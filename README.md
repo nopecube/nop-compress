@@ -56,6 +56,14 @@ The Mac desktop app also restored 29 files with matching hashes. On Windows, we 
 
 The Ubuntu ARM64 guest had 4 virtual CPUs and 5 GiB of memory. The x86-64 build ran under Rosetta in that guest. Its numbers describe emulation. The Mac and two Linux test builds also exchanged plain and encrypted archives in six directions. All **312 file checks** passed.
 
+## From Mac to Windows and back
+
+[![All 104 file comparisons passed. Four transfers, each with 26 files, covered plain and encrypted archives in both directions.](nop-exchange.png)](exchange.csv)
+
+We opened the Mac archives on Windows, then sent newly created Windows archives back to the Mac. **Every restored file matched its original SHA-256.** Both systems produced identical unencrypted archives. The encrypted archives differed in bytes and recovered the same files. We also tested a damaged copy of each archive. Both readers rejected the copies and left no partial files.
+
+[Inspect the four transfers and archive digests](exchange.csv)
+
 ## First archive
 
 1. **Choose a folder.** Pick an output location outside it. A recipient needs NOP to unpack a `.nop` file. Choose ZIP when the recipient uses a different archiver.
