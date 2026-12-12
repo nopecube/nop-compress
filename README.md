@@ -11,13 +11,17 @@
 | Platform | Package | Integrity |
 |:--|:--|:--|
 | macOS 26+ · Apple silicon | [Desktop + CLI ↗](https://github.com/nopecube/nop-compress/releases/download/v1.8.7-beta.1/NOP-1.8.7-macOS-arm64.zip) | [SHA-256](https://github.com/nopecube/nop-compress/releases/download/v1.8.7-beta.1/SHA256SUMS-macOS-arm64.txt) |
-| Windows 11 · x64 | [Portable desktop + CLI ↗](https://github.com/nopecube/nop-compress/releases/download/v1.8.7-beta.1/NOP-1.8.7-Windows-x64-Portable.zip) | [SHA-256](https://github.com/nopecube/nop-compress/releases/download/v1.8.7-beta.1/SHA256SUMS-Windows-x64.txt) |
+| Windows 11 · x64 | [Setup · Desktop + CLI ↗](https://github.com/nopecube/nop-compress/releases/download/v1.8.7-beta.1/NOP-1.8.7-Windows-x64-Setup.exe) | [SHA-256][win-sha] |
+| Windows 11 · x64 | [Portable ZIP · Desktop + CLI ↗](https://github.com/nopecube/nop-compress/releases/download/v1.8.7-beta.1/NOP-1.8.7-Windows-x64-Desktop.zip) | [SHA-256][win-sha] |
 | Ubuntu 24.04 · x86-64 | [Command line ↗][x86] | [SHA-256][x86-sha] |
 | Ubuntu 24.04 · ARM64 | [Command line ↗][arm] | [SHA-256][arm-sha] |
 
 **Mac** · Signed by Nopecube LLC and notarized by Apple. Unzip the download and open **NOP.app**. Keep the NOP folder intact for the CLI.
 
-**Windows** · This portable beta is **unsigned**. Windows may warn about the publisher. Check the ZIP’s SHA-256, extract it into a new folder and open **nop.exe**. The terminal program is **nop-cli.exe**.
+**Windows** · Choose Setup for a per-user installation or extract the entire portable ZIP to a fresh folder. Keep **engine** beside **nop.exe** and **nop-cli.exe**. Open **nop.exe** for the desktop app.
+
+> [!IMPORTANT]
+> Setup and the Windows launchers use our self-signed beta certificate. Windows can show an unknown publisher warning. Check the download’s [SHA-256][win-sha] before opening it. The certificate does not establish a publicly trusted publisher identity.
 
 GitHub’s automatic source archives contain documentation and graphics. NOP Compress is proprietary.
 
@@ -46,11 +50,21 @@ These are separate **packaged CLI** tests on 26 web assets (4,269,375 bytes). Ti
 | Test environment | Pack | Test | Extract | Files matched |
 |:--|--:|--:|--:|--:|
 | [macOS 27.2 · M4](https://nopecube.com/assets/nop/macOS.json) | 182.97 | 76.30 | 76.66 | 78/78 |
-| [Windows 11 · x64](https://nopecube.com/assets/nop/Windows.json) | 2,324.33 | 1,581.93 | 1,875.92 | 78/78 |
+| [Windows 11 · x64](https://nopecube.com/assets/nop/Windows.json) | 266.33 | 114.78 | 129.35 | 78/78 |
 | [Ubuntu 24.04 · ARM64 VM](https://nopecube.com/assets/nop/Linux-ARM64.json) | 226.30 | 121.24 | 120.85 | 78/78 |
 | [Ubuntu 24.04 · x86-64 via Rosetta](https://nopecube.com/assets/nop/Linux-x64.json) | 439.28 | 288.31 | 286.20 | 78/78 |
 
-Each CLI produced a **3,687,656-byte** archive. The Windows portable CLI took the longest on this short task. The times include startup, so they cannot tell us how much time the compression engine used on its own.
+Each CLI produced a **3,687,656-byte** archive. The times include process startup. Each row describes one machine and runtime.
+
+### Faster Windows startup
+
+The portable ZIP unpacks the runtime once. On the same Windows 11 computer, packing the 26 files went from **2152.17 ms to 266.33 ms**. Extracting took **129.35 ms**, down from 1556.69 ms. These figures include the cost of starting the program on every run.
+
+[![Single-file and desktop ZIP medians on Windows. Packing took 2152.17 and 266.33 ms, testing 2262.17 and 114.78 ms, extraction 1556.69 and 129.35 ms.](nop-windows.png)](windows.csv)
+
+[Compare all three Windows layouts](windows.csv) · [Single-file measurements](https://nopecube.com/assets/nop/Windows-single.json) · [Desktop ZIP measurements](https://nopecube.com/assets/nop/Windows.json)
+
+We ran Setup in an isolated folder and checked the installed app, then removed it. The test file survived. The existing installation and the NOP registry entries we checked stayed unchanged. We extracted a fresh copy of the ZIP and tested it independently. All three layouts passed **234 of 234** file comparisons across nine extractions.
 
 The Mac desktop app also restored 29 files with matching hashes. On Windows, we confirmed the version in the Settings window. The test suite passed 307 tests and skipped 60. Both large sparse file tests passed.
 
@@ -95,9 +109,10 @@ sha256sum --check --ignore-missing SHA256SUMS.txt
 
     shasum -a 256 -c SHA256SUMS-macOS-arm64.txt
 
-**Windows** · In PowerShell, compare this result with SHA256SUMS-Windows-x64.txt.
+**Windows** · In PowerShell, run the command for your download. Compare the full result with the matching line in **SHA256SUMS-Windows-Desktop.txt**.
 
-    (Get-FileHash .\NOP-1.8.7-Windows-x64-Portable.zip -Algorithm SHA256).Hash
+    (Get-FileHash .\NOP-1.8.7-Windows-x64-Setup.exe -Algorithm SHA256).Hash
+    (Get-FileHash .\NOP-1.8.7-Windows-x64-Desktop.zip -Algorithm SHA256).Hash
 
 </details>
 
@@ -111,3 +126,5 @@ sha256sum --check --ignore-missing SHA256SUMS.txt
 [x86-sha]: https://github.com/nopecube/nop-compress/releases/download/v1.8.7-beta.1/SHA256SUMS-x86_64.txt
 [arm]: https://github.com/nopecube/nop-compress/releases/download/v1.8.7-beta.1/NOP-1.8.7-Linux-aarch64-CLI.tar.gz
 [arm-sha]: https://github.com/nopecube/nop-compress/releases/download/v1.8.7-beta.1/SHA256SUMS.txt
+
+[win-sha]: https://github.com/nopecube/nop-compress/releases/download/v1.8.7-beta.1/SHA256SUMS-Windows-Desktop.txt

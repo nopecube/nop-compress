@@ -2,4 +2,4 @@ from,to,archive,bytes,sha256_matches,files,archive_sha256,damaged_copy,partial_o
 macOS,Windows,Plain,3687656,26,26,1d377b5beda96a1632dc3522e84adf06ec4bb650d559315e2119eadaed937eed,rejected,none
 macOS,Windows,Encrypted,3687757,26,26,93d57210621d11e9cce6b59eb81c43d61d98444393303ac193f9233fa217d945,rejected,none
 Windows,macOS,Plain,3687656,26,26,1d377b5beda96a1632dc3522e84adf06ec4bb650d559315e2119eadaed937eed,rejected,none
-Windows,macOS,Encrypted,3687757,26,26,48742d9bd7ba7ae87080faeec596d2f9787cb6f1d545f2ce491f3300a96a7a3d,rejected,none
+Windows,macOS,Encrypted,3687757,26,26,40ca569233ca159e07649badffea7f2ead4d3066bbc4be401724bf528a94f254,rejected,none
