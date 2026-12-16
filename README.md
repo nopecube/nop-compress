@@ -2,9 +2,15 @@
 
 <p align="center"><a href="#downloads"><b>Downloads</b></a> &nbsp; · &nbsp; <a href="#first-archive">Quick start</a> &nbsp; · &nbsp; <a href="BENCHMARKS.md">Benchmark tables</a> &nbsp; · &nbsp; <a href="https://nopecube.com/projects/nop-compress/">Interactive charts</a></p>
 
+**NOP Compress for Windows is now free on [Microsoft Store](https://apps.microsoft.com/detail/9N37T48KN454)**, published by NOPECUBE LLC. GitHub beta packages remain available below.
+
 **NOP Compress** packs files locally into a lossless `.nop` archive. Test it before sharing, then extract to a fresh folder. Use **Balanced** for daily work or **Maximum** when a smaller transfer matters more than time.
 
 ## Downloads
+
+**Windows** · [Get NOP Compress free on Microsoft Store ↗](https://apps.microsoft.com/detail/9N37T48KN454)
+
+**GitHub beta packages**
 
 **[1.8.7 Beta 1](https://github.com/nopecube/nop-compress/releases/tag/v1.8.7-beta.1)** &nbsp;·&nbsp; Choose your operating system and CPU. Keep the originals and a separate backup while testing.
 
@@ -21,7 +27,7 @@
 **Windows** · Choose Setup for a per-user installation or extract the entire portable ZIP to a fresh folder. Keep **engine** beside **nop.exe** and **nop-cli.exe**. Open **nop.exe** for the desktop app.
 
 > [!IMPORTANT]
-> Setup and the Windows launchers use our self-signed beta certificate. Windows can show an unknown publisher warning. Check the download’s [SHA-256][win-sha] before opening it. The certificate does not establish a publicly trusted publisher identity.
+> The GitHub Windows Setup and portable launchers use our self-signed beta certificate. Windows can show an unknown publisher warning. Check the download’s [SHA-256][win-sha] before opening it. The certificate does not establish a publicly trusted publisher identity.
 
 GitHub’s automatic source archives contain documentation and graphics. NOP Compress is proprietary.
 
@@ -128,3 +134,4 @@ sha256sum --check --ignore-missing SHA256SUMS.txt
 [arm-sha]: https://github.com/nopecube/nop-compress/releases/download/v1.8.7-beta.1/SHA256SUMS.txt
 
 [win-sha]: https://github.com/nopecube/nop-compress/releases/download/v1.8.7-beta.1/SHA256SUMS-Windows-Desktop.txt
+
