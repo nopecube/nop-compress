@@ -13,7 +13,8 @@ python nop.py extract example.nop -o restored.md
 python -B -m unittest discover -v
 ```
 
-On Windows activate the environment with `.venv\Scripts\Activate.ps1`.
+On Windows, activate the environment in PowerShell with `.venv\Scripts\Activate.ps1`.
+With Python on PATH, `.\nop.cmd --help` runs the same CLI.
 PyCryptodomex is needed for encrypted archives. System libarchive is required
 for 7z and certain other external archive formats. RAR creation requires the
 separately installed RAR command-line tool.

@@ -1,0 +1,3 @@
+# Preserve the Windows launcher and byte-pinned third-party build inputs.
+/nop.cmd -text
+/installer/third_party/** -text
