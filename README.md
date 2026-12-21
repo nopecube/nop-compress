@@ -6,6 +6,8 @@
 
 **NOP Compress** packs files locally into a lossless `.nop` archive. Test it before sharing, then extract to a fresh folder. Use **Balanced** for daily work or **Maximum** when a smaller transfer matters more than time.
 
+Developed by **NOPECUBE LLC**, a U.S. company. English is the primary language of this repository's documentation. [Translations](docs/translations/README.md) are available separately.
+
 **Open source** · [Core and CLI](#source-code) · [Archive format](FORMAT.md) · [Build and test](BUILD.md) · [GPL-3.0-only](LICENSE)
 
 ## Downloads
@@ -24,7 +26,7 @@
 | Ubuntu 24.04 · x86-64 | [Command line ↗][x86] | [SHA-256][x86-sha] |
 | Ubuntu 24.04 · ARM64 | [Command line ↗][arm] | [SHA-256][arm-sha] |
 
-**Mac** · Signed by Nopecube LLC and notarized by Apple. Unzip the download and open **NOP.app**. Keep the NOP folder intact for the CLI.
+**Mac** · Signed by NOPECUBE LLC and notarized by Apple. Unzip the download and open **NOP.app**. Keep the NOP folder intact for the CLI.
 
 **Windows** · Choose Setup for a per-user installation or extract the entire portable ZIP to a fresh folder. Keep **engine** beside **nop.exe** and **nop-cli.exe**. Open **nop.exe** for the desktop app.
 
@@ -40,7 +42,7 @@ The NOP core, command-line interface, archive format specification, build helper
 | Start here | What you can explore |
 | --- | --- |
 | [CLI](nop.py) · [Archive engine](nop_archive.py) · [Codecs](nop_codec.py) | Pack, verify and restore files |
-| [Format specification](FORMAT.md) (Türkçe) | Record layouts, version requirements and integrity checks |
+| [Format specification](FORMAT.md) | Record layouts, version requirements and integrity checks |
 | [Build instructions](BUILD.md) · [Archive tests](test_nop_archive.py) | Optional acceleration, encryption and the test suite |
 | [Third-party notices](THIRD_PARTY.md) | Upstream code, licenses and local changes |
 
@@ -70,7 +72,7 @@ In a separate run on the same folder, **Maximum** saved another 2.36 MB. Packing
 
 The same files packed separately tell a different story. NOP led on archive size for **10 of 27** inputs and on packing speed for **17 of 27**. Eight archives grew slightly. The JPEGs accounted for the overall size lead.
 
-[![Six JPEGs totalled 12.59 MB with NOP and 15.24 MB with TAR plus Zstandard. For the other 21 inputs, 7z led at 42.12 MB versus 44.46 MB for NOP.](nop-split.png)](BENCHMARKS.md)
+[![Six JPEGs totaled 12.59 MB with NOP and 15.24 MB with TAR plus Zstandard. For the other 21 inputs, 7z led at 42.12 MB versus 44.46 MB for NOP.](nop-split.png)](BENCHMARKS.md)
 
 In the expanded 28-input test, adding a generated set of 40,000 small CSV files changed the ranking again. NOP took 2.403 s to pack and 2.348 s to extract, the quickest totals in that workload.
 
@@ -153,7 +155,7 @@ sha256sum --check --ignore-missing SHA256SUMS.txt
 
 [English](https://nopecube.com/projects/nop-compress/) · [Türkçe](https://nopecube.com/tr/projects/nop-compress/) · [العربية](https://nopecube.com/ar/projects/nop-compress/) · [Español](https://nopecube.com/es/projects/nop-compress/) · [Français](https://nopecube.com/fr/projects/nop-compress/) · [Português](https://nopecube.com/pt-br/projects/nop-compress/) · [简体中文](https://nopecube.com/zh-hans/projects/nop-compress/) · [हिन्दी](https://nopecube.com/hi/projects/nop-compress/) · [বাংলা](https://nopecube.com/bn/projects/nop-compress/)
 
-© Nopecube LLC. Third-party components retain their respective licenses.
+© NOPECUBE LLC. Third-party components retain their respective licenses.
 
 [x86]: https://github.com/nopecube/nop-compress/releases/download/v1.8.7-beta.1/NOP-1.8.7-Linux-x86_64-CLI.tar.gz
 [x86-sha]: https://github.com/nopecube/nop-compress/releases/download/v1.8.7-beta.1/SHA256SUMS-x86_64.txt

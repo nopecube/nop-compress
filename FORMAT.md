@@ -1,276 +1,278 @@
-# NOP arşiv biçimi
+# NOP archive format
 
-NOP 1.8, Dengeli ve Maksimum modlarında sıkıştırılabilir büyük dosyalar, JPEG ve TrueType için yöntem 14–16’yı ekler. İlk gösterimler 1.8.0 ile okunabilir. Sonraki gösterimlerin gerektirdiği sürümler aşağıda belirtilmiştir. `NSB1`, `NJS2` ve XOR dönüşümlü TrueType kanalları için NOP 1.8.5 gerekir. Paralel kaynak tablolarını içeren `NSI2` gösterimi NOP 1.8.6 gerektirir. Yöntem 13 içindeki `NPQ1` ve `NSB1` kodu 129 için NOP 1.8.7 gerekir.
+[Turkish translation](docs/translations/tr/FORMAT.md)
 
-NOP 1.7, bir dosyanın tamamını kapsayan yöntem 13’ü ekler. Tüm sıkıştırma modlarında kullanılabilir. `--compatible` bu yöntemi kapatır.
+NOP 1.8 adds methods 14–16 for large compressible files, JPEG, and TrueType in Balanced and Maximum modes. The initial representations can be read by 1.8.0. Version requirements for later representations are listed below. `NSB1`, `NJS2`, and XOR-transformed TrueType channels require NOP 1.8.5. The `NSI2` representation with parallel resource tables requires NOP 1.8.6. `NPQ1` in method 13 and `NSB1` code 129 require NOP 1.8.7.
 
-NOP 1.6, v1 dizinlerinde ardışık küçük dosyaların adlarını ve içeriklerini birlikte sıkıştıran `S` kaydını ekler. Bu kaydı içeren arşivleri açmak için en az 1.6 gerekir. Önceki sürümler için `--compatible` seçeneği `S` kaydını ve yöntem 11'i kapatır. Bu seçenek parola korumasıyla birlikte kullanılamaz.
+NOP 1.7 adds method 13, which covers an entire file. It is available in all compression modes. `--compatible` disables this method.
 
-NOP 1.5, v1 çerçevesine yöntem 11'i ve parola koruması için ayrı bir v2 dış çerçeve ekler. Her ikisi de en az 1.5 okuyucusu gerektirir. 1.4 ile paylaşım için `--compatible` kullanın. RGB ve RGBA fark süzgeci, yöntem 3 içinde standart XZ Delta başlığı kullanır.
+NOP 1.6 adds the `S` record, which compresses the names and contents of consecutive small files in v1 directories together. Archives containing this record require at least 1.6. For earlier versions, `--compatible` disables the `S` record and method 11. This option cannot be used with password protection.
 
-NOP 1.3, `--embedded` seçilirse yöntem 10'u, `media backup --photos` seçilirse sürüm 2 medya bildirimini kullanabilir. Bu kayıtları yorumlamak için en az NOP 1.3 gerekir. İsteğe bağlı `.nopd` ve `.nopr` bağımsız dosyalardır. Bunların oluşturulması `.nop` dosyasını değiştirmez.
+NOP 1.5 adds method 11 to the v1 frame and a separate v2 outer frame for password protection. Both require a reader of at least 1.5. Use `--compatible` when sharing with 1.4. The RGB and RGBA difference filter uses a standard XZ Delta header within method 3.
 
-NOP 1.2 aynı çerçeveye yöntem 252 ve 253'ü ekler. Bunları kullanan arşivler en az 1.2 okuyucusu gerektirir. Yöntem 3'teki x86 süzgeci XZ akışının kendi başlığında tarif edilir.
+NOP 1.3 can use method 10 when `--embedded` is selected and a version 2 media manifest when `media backup --photos` is used. At least NOP 1.3 is needed to interpret these records. The optional `.nopd` and `.nopr` files are independent files. Creating them does not modify the `.nop` file.
 
-NOP 1.1 aynı çerçeveye yöntem 9'u ekler. 1.1 okuyucusu 1.0 arşivlerini açar. 1.0 okuyucusu, yöntem 9 içeren bir arşive rastladığında bilinmeyen blok yöntemi bildirir. Sadece eski yöntemlerle yazılmış dosyalar iki sürüm arasında taşınabilir.
+NOP 1.2 adds methods 252 and 253 to the same frame. Archives using them require a reader of at least 1.2. The x86 filter in method 3 is described in the XZ stream's own header.
 
-Çok baytlı tamsayılar küçük uçlu yazılır. Aşağıdaki harfler tek bir ASCII baytına karşılık gelir. Sıkıştırma modu yalnızca kodlayıcının aday seçimini etkiler. Açmak için mod, harici sözlük veya model dosyası gerekmez.
+NOP 1.1 adds method 9 to the same frame. The 1.1 reader opens 1.0 archives. The 1.0 reader reports an unknown block method when it encounters an archive containing method 9. Files written using only the older methods can be shared between the two versions.
 
-## Çerçeve
+Multibyte integers are written in little-endian order. The letters below each correspond to one ASCII byte. Compression mode affects only the encoder's candidate selection. Decoding requires no mode, external dictionary, or model file.
 
-| Alan | Baytlar |
+## Frame
+
+| Field | Bytes |
 |---|---|
-| İmza ve sürüm | `4e 4f 50 1a 01` |
-| Kök tipi | `F` dosya, `D` dizin |
-| Kök verisi | Aşağıdaki dosya veya dizin gövdesi |
-| Bütünlük | 32 ham bayt SHA-256, ardından akış sonu |
+| Signature and version | `4e 4f 50 1a 01` |
+| Root type | `F` file, `D` directory |
+| Root data | File or directory body below |
+| Integrity | 32 raw SHA-256 bytes, followed by end of stream |
 
-Dosya gövdesi bir `uint64` özgün uzunlukla başlar. Yöntem 13–16 kullanıldığında bu uzunluğu tek bir çerçeve karşılar. Diğer yöntemlerde dosya başından hizalanmış, her biri en çok 1.048.576 baytlık ardışık veri blokları bu uzunluğu tamamlar. Son blok dışında tüm bloklar tam boydadır. Boş dosyanın blok başlığı yoktur. Dosya adı kökte yazılmaz.
+A file body starts with a `uint64` original length. For methods 13–16, a single frame covers this length. For other methods, consecutive data blocks aligned from the start of the file, each at most 1,048,576 bytes, cover this length. All blocks except the last are full-sized. An empty file has no block header. The file name is not written at the root.
 
-Dizin gövdesinde tekil çocuk için `F` veya `D`, `uint8` UTF-8 ad uzunluğu, ad ve ilgili gövde yazılır. `S` aynı dizindeki birkaç dosyayı temsil eder. `E` o dizini kapatır. Ad tek bir bileşendir. Kardeşler `NFC(name.casefold())` anahtarına göre kesin artan sıradadır. Eşit anahtar reddedilir. Referans uygulamanın ad politikası ve çıkarma sınırları kullanım kılavuzunda yer alır. [Kullanım kılavuzu](README.md)
+In a directory body, an individual child is written as `F` or `D`, a `uint8` UTF-8 name length, the name, and the corresponding body. `S` represents several files in the same directory. `E` closes that directory. A name is a single component. Siblings are in strictly increasing order by the key `NFC(name.casefold())`. Equal keys are rejected. The reference implementation's naming policy and extraction limits are in the [User guide](README.md).
 
-Özet girdisi, imza/sürüm, kök tipi, tüm dizin komutları ve ad kayıtları, dosyaların sekiz baytlık uzunlukları ve özgün dosya baytlarının aynı akış sırasındaki birleşimidir. Sıkıştırılmış blok başlıkları ve yükleri yerine, dosyaların geri açılmış baytları özete girer. Böylece farklı sıkıştırma modları aynı mantıksal ağaç için aynı özeti üretir.
+The digest input is the concatenation, in stream order, of the signature/version, root type, all directory commands and name records, the eight-byte file lengths, and the original file bytes. Decoded file bytes enter the digest in place of compressed block headers and payloads. Different compression modes thus produce the same digest for the same logical tree.
 
-## Dosya boyunca XOR kuralları
+## File-wide XOR rules
 
-Yöntem 13 ilk blok başlığında bir kez yer alır ve dosyanın tamamını temsil eder. Başlıktaki `uint32` uzunluk kural yükünün bayt sayısıdır. Bu sayı 1–1.048.576 aralığındadır ve özgün dosya uzunluğunu aşamaz. Açıcı dosyanın `uint64` uzunluğunu çıktı kotasına sayar. Diğer dosyaların blok geçmişi bu çerçeveyi okumaz veya yazmaz.
+Method 13 appears once in the first block header and represents the entire file. The `uint32` length in the header is the number of bytes in the rule payload. It is in the range 1–1,048,576 and cannot exceed the original file length. The decoder counts the file's `uint64` length against the output quota. Other files' block history does not read or write this frame.
 
-Yükün ilk dört baytı `NPQ1` ise aşağıdaki sayısal gösterim uygulanır. Diğer durumlarda kural yükü `uint32` kural sayısıyla başlar. Kurallar sırayla numaralanır. Her kayıt bir ASCII etiketle başlar. Aşağıdaki maskeler 32 bit küçük uçludur. Bir başvuru en çok üç baytlık işaretsiz, en kısa biçimde yazılmış LEB128 dizisidir. En çok 32.768 kural bulunabilir.
+If the first four payload bytes are `NPQ1`, the numeric representation below applies. Otherwise, the rule payload starts with a `uint32` rule count. Rules are numbered in order. Each record starts with an ASCII tag. The masks below are 32-bit little-endian values. A reference is an unsigned, shortest-form LEB128 sequence of at most three bytes. There can be at most 32,768 rules.
 
-| Etiket | Alanlar | Ürettiği baytlar |
+| Tag | Fields | Bytes produced |
 |---|---|---|
-| `L` | 252 bayt | Dört sıfır baytını izleyen 252 baytlık yaprak |
-| `A` | Altı adet `uint32` | 64 sözcüklük yaprak. İndeksin 1 olan bitlerine karşılık gelen katsayılar XOR ile birleştirilir. |
-| `J` | Sol başvuru, sağ başvuru, maske | Eşit yükseklikteki iki alt ağacın birleşimi. Sağ tarafta her sözcüğe ayrıca maske uygulanır. |
-| `D` | Tek başvuru, maske | Aynı alt ağacın iki kopyası. İkinci kopyadaki her sözcüğe ayrıca maske uygulanır. |
+| `L` | 252 bytes | A 252-byte leaf preceded by four zero bytes |
+| `A` | Six `uint32` values | A 64-word leaf. Coefficients corresponding to set bits of the index are XORed together. |
+| `J` | Left reference, right reference, mask | A join of two subtrees of equal height. The mask is also applied to each word on the right. |
+| `D` | One reference, mask | Two copies of the same subtree. The mask is also applied to each word in the second copy. |
 
-Her alt ağaç yalnızca önceki kurallara başvurur. Dosyadaki tam 256 baytlık parça sayısının ikili gösteriminde 1 olan her bit için, en büyükten küçüğe, bir kök başvurusu ve dört baytlık başlangıç maskesi yazılır. Her kökün yüksekliği ilgili bit konumuna eşit olmalıdır. Son `dosya_uzunluğu % 256` bayt doğrudan saklanır. Normal NOP SHA-256 özeti açılmış tüm dosya baytlarını kapsar.
+Each subtree refers only to earlier rules. For each set bit in the binary representation of the number of complete 256-byte pieces in the file, from highest to lowest, a root reference and four-byte initial mask are written. Each root's height must equal the corresponding bit position. The final `file_length % 256` bytes are stored directly. The normal NOP SHA-256 digest covers all decoded file bytes.
 
-### NPQ1 sayısal kayıtları
+### NPQ1 numeric records
 
-1.8.7, yöntem 13’te geçerli hiçbir kural sayısıyla karışmayan dört ASCII baytını (`NPQ1`) ayırır. En az 2 MiB’lik dosyalarda kullanılır. Devamında birer baytla sözcük genişliği `w` (1, 2, 4 veya 8) ve sütun sayısı `k`, ardından `uint16` düzeltme sayısı `n` vardır. Tüm sayılar işaretsiz ve küçük sonludur. Satır genişliği `1 ≤ w × k ≤ 128` bayttır. `n ≤ 4096` olmalıdır.
+Version 1.8.7 reserves four ASCII bytes (`NPQ1`) that cannot be confused with any valid rule count in method 13. It is used for files of at least 2 MiB. Next come one byte each for word width `w` (1, 2, 4, or 8) and column count `k`, followed by a `uint16` correction count `n`. All numbers are unsigned and little-endian. Row width is `1 ≤ w × k ≤ 128` bytes. `n ≤ 4096` is required.
 
-Her sütun için sırasıyla `a, b, c` katsayıları, her biri `w` bayt olarak kaydedilir. Sıfırdan başlayan `r` satırında her sütunun değeri `(a + r × b + r × (r − 1) / 2 × c) mod 2^(8w)` olur. Bölme tam sayılar üzerinde, mod işleminden önce yapılır. Sütunlar sırayla yazılır. Son kayıt özgün uzunlukta kesilir.
+For each column, coefficients `a, b, c` are stored in order, each in `w` bytes. At zero-based row `r`, each column's value is `(a + r × b + r × (r − 1) / 2 × c) mod 2^(8w)`. Division is performed on integers before the modulo operation. Columns are written in order. The final record is truncated to the original length.
 
-Düzeltmeler `uint64` mutlak konum ve tek baytlık özgün değerden oluşur. Konumlar dosyanın içinde ve kesin artan sırada olmalıdır. Düzeltme tahmini etkilemez. Toplam yük uzunluğu tam olarak `8 + 3wk + 9n` bayttır. Kodlayıcı ilk 64 KiB’den aday bulur ve her baytı kontrol eder. Düzeltme sınırı aşılırsa girdiyi yeniden okuyarak olağan yöntemlere döner.
+Corrections consist of a `uint64` absolute position and one byte containing the original value. Positions must be within the file and strictly increasing. A correction does not affect the prediction. The total payload length is exactly `8 + 3wk + 9n` bytes. The encoder finds candidates from the first 64 KiB and checks every byte. If the correction limit is exceeded, it rereads the input and falls back to the ordinary methods.
 
-## Büyük dosya, JPEG ve TrueType çerçeveleri
+## Large-file, JPEG, and TrueType frames
 
-Yöntem 14–16 dosyanın ilk ve tek çerçevesinde yazılır. Her birinde `0 < yük_uzunluğu ≤ özgün_uzunluk ≤ 64 MiB` olmalıdır. Açıcı önce dosyayı çıktı kotasına sayar. Arşiv özeti ve dosya özeti özgün dosya baytlarını kapsar. Bu çerçeveler 32 yuvalı blok geçmişinden bağımsızdır.
+Methods 14–16 are written in the first and only frame of a file. Each requires `0 < payload_length ≤ original_length ≤ 64 MiB`. The decoder first counts the file against the output quota. The archive digest and file digest cover the original file bytes. These frames are independent of the 32-slot block history.
 
-- **14** — Dört ASCII baytı `NSL2`, bir LZMA2 sözlük özellik baytı ve sonlandırılmış tek ham LZMA2 akışı. Sözlük en çok 16 MiB’dir. Harici sözlük gerekmez.
-  1.8.4 ayrıca küçük sonlu ICU `CmnD` paketlerini `NSI1` imzasıyla saklayabilir. Sözlük baytı ve LZMA2 akışı aynı kuralları izler. LZMA2 çıktısında kaynaklar veri biçimi, 16 KiB'lik boyut dilimi ve ilk takma ada göre sıralıdır. İçindekiler tablosundaki konumlar bu düzeni gösterir. Açıcı kayıtları ilk adlarına göre fiziksel sıraya döndürür ve konumları yeniden yazar. Kayıtların hizalama dolguları ve aynı konumu kullanan takma adlar korunur.
-  1.8.5 ile gelen `NSB1` imzasını bir baytlık dönüşüm kodu, küçük sonlu `uint32` ara uzunluk ve kod 129 dışında tek Brotli akışı izler. Özgün dosya en çok 8 MiB, ara uzunluk 1 ile özgün uzunluk arasındadır. Akış tam olarak ara uzunluk kadar bayt üretir. Artan girdi, erken bitiş ve özgün uzunlukla uyuşmayan sonuçlar reddedilir.
-  - Kod `1` doğrudan veridir. `2–64` değerleri kayıt genişliği `w` anlamına gelir. İki durumda da ara uzunluk özgün uzunluğa eşittir. Sütun `j` içinde özgün dosyanın `j, j+w, j+2w, …` konumları vardır. Açıcı sütunları sıfırdan başlayarak artan sırayla okur. Sondaki eksik kayda dolgu eklenmez.
-  - Kod `128`, her satırı LF ile biten, NUL içermeyen ASCII metin için kullanılır. Her satırda üst biti bir olan işaretçinin alt yedi biti, önceki satırın başından kopyalanacak bayt sayısını verir. Önceki satırın LF baytı kopyaya girmez. İlk satırda sayı sıfırdır. Ardından bir sonraki işaretçiye veya akışın sonuna dek üst biti sıfır olan kalan baytlar gelir. Açıcı LF baytını geri ekler. Kalan baytlarda NUL ve LF bulunamaz. Diğer dönüşüm kodları geçersizdir.
-  - Kod `129` iki CPU ailesi barındıran çok mimarili Mach-O dosyaları içindir. Ara uzunluk özgün uzunluğa eşittir. Önce özgün büyük sonlu `CA FE BA BE` başlığı, 32 bit mimari sayısı (2–32) ve her mimarinin 20 baytlık özgün tablosu gelir. Ardından büyük sonlu `uint32` olarak ilk sıkıştırılmış akışın uzunluğu ve iki bağımsız Brotli akışı yazılır. İkinci akış kalan alanı tam doldurur. Her iki akış da sıfırdan uzun ve ilgili ham bölgesinden büyük olamaz.
-    1. Tablodaki CPU türü tam bir kez değişir. Her başlangıç tablo sonrasında olmalı ve bir önceki dilimle çakışmamalıdır. Bildirilen boyut en az 4096 bayttır ve dilim dosya içinde kalır. Her dilim bir sonraki başlangıca veya dosya sonuna kadar olan dolguyu da taşır.
-    2. Her CPU ailesindeki dilimler kendi başlangıçlarından itibaren 512 KiB’lik şeritlere bölünür. Aynı sıra numaralı şeritler tablo sırasıyla art arda gelir. Bitmiş dilimler atlanır. Tablo sonu ile ilk dilim arasındaki dolgu ilk aile akışının sonuna eklenir.
-    3. CPU türü 7 veya `0x01000007` ise her şerit soldan sağa taranır. Beş bayt sığıyorsa ve ilk bayt `E8` veya `E9`, beşinci bayt `00` veya `FF` ise aradaki küçük sonlu üç bayta ilk baytın dilim içi konumu mod 2²⁴ eklenir. Açarken aynı değer çıkarılır. Beş bayt sığıyorsa her `E8` ve `E9` kodunda, yüksek bayt dönüşüme uygun olmasa bile beş bayt ilerlenir. Diğer durumda bir bayt ilerlenir. Şeritler arasında eşleşme aranmaz.
-  - 1.8.6, büyük ICU `CmnD` paketleri için `NSI2` imzasını ekler. Özgün uzunluk 16–64 MiB aralığında ve 16’nın katıdır. Yük özgün uzunluktan küçüktür. Aşağıdaki tüm sayılar küçük sonludur.
-    1. Dört adet `uint16` sırayla diğer bölgelerin, `ResB`, `Dict` ve `cnvt` bölgelerinin sayılarını verir. İlk grup en az bir bölge, diğer üç grup birlikte en az bir bölge içerir. Toplam en fazla 25.001’dir. Birden çok adın paylaştığı bir konum bir kez saklanır. 1.8.7 kodlayıcısı uygun `ResB` kayıtlarının anahtar, metin ve tablo alanlarını 16 bayt sınırlarında ayrı bölgelere ayırabilir. Açıcı aynı konum tablosunu kullanır.
-    2. Her bölge için özgün dosya içindeki başlangıç konumu `uint32` olarak grup sırasıyla yazılır. İlk konum sıfırdır. Konumlar benzersiz, 16 bayta hizalı ve dosya boyutundan küçük olmalıdır. Bir bölgenin sonu fiziksel olarak sonraki başlangıç konumudur. Son bölge dosya sonunda biter. Başlık, içindekiler tablosu, adlar ve dolgu baytları da tam olarak bu bölgelerin içindedir.
-    3. Her dolu grupta bölgeler listelendikleri sırayla birleştirilir. Önce sıfırdan başlayan çift konumlardaki, ardından tek konumlardaki baytlar saklanır. Her iki dizinin uzunluğu `h` ve parça sayısı `p = ceil(h / 3145728)` olur. Her dizide `i` sıfırdan başlayarak artar. Bir parça `floor(h × i / p)` konumundan `floor(h × (i+1) / p)` konumuna kadar uzanır. Son konum parçaya girmez.
-    4. Her parçanın önünde `uint32` yük uzunluğu vardır. Sıfır, hesaplanan parça uzunluğunda ham veri anlamına gelir. Diğer değerler parça uzunluğundan küçük olmalı ve tek bir Brotli akışının uzunluğunu vermelidir. Pencere en fazla 22 bittir. Açıcı bütün girdi baytlarını tüketmeli, her parçadan tam olarak beklenen sayıda bayt üretmeli ve son parçadan sonra fazladan veri kalmadığını doğrulamalıdır. Çift ve tek baytlar birleştirilip bölgeler özgün konumlarına yazılır.
-- **15** — Klasik gösterim tek Brunsli akışıdır. Çözücü JPEG’in DCT katsayılarıyla birlikte dosya yapısını, üstverisini ve kodlama ayrıntılarını geri kurar. Sonuç arşivde bildirilen uzunluğa eşit olmalıdır.
-  1.8.4 okuyucusu ayrıca `NJS1` imzalı dört bağımsız JPEG şeridini açar. İmzadan sonraki beş küçük sonlu `uint32` alan özgün tarama başlığının bayt uzunluğunu, SOF yüksekliğinin başlık içindeki konumunu, özgün yüksekliği, EOI sonrasındaki ekin uzunluğunu ve yeniden başlatma işareti kullanımını (0 veya 1) verir. Sonraki dört `(açılmış JPEG uzunluğu, Brunsli uzunluğu)` çifti küçük sonlu `uint32` kullanır. Ek baytlarını dört Brunsli akışı izler. Açıcı, yükseklik alanı dışında başlıkların özdeş olduğunu ve şerit yüksekliklerinin toplamını denetler. İlk başlıktaki yüksekliği geri yazar, her şeridin tarama baytlarını sırayla birleştirir, gerekirse araya `FF D7` ekler ve özgün EOI ile eki yazar. Her şerit 64 MiB çözücü bellek tahmini sınırına tabidir.
-  1.8.5 sürümünde `NJS2` aynı yapıyı altı uzunluk çifti ve altı şeritle kullanır. Şerit başına çözücü tahmini toplam 256 MiB sınırının altıda birini aşamaz. Katılma noktaları tam bayt ve MCU satırı sınırlarına denk gelir. Kodlayıcı, altı şeridin boyları fazla dengesizse dört şeridi dener. 1.8.6 her iki durumda da tarama baytlarını şeritlere dengeli dağıtmaya çalışır. Şerit sayısına ait imzalar değişmez.
-- **16** — Önce özgün `glyf` tablosunun başlangıcı ve uzunluğu iki `uint32` olarak yazılır. Ardından aşağıdaki 14 kanalın her biri için iki `uint32` gelir. İlki özgün kanal uzunluğudur. İkincinin alt 30 biti saklanan uzunluğu verir. Üst iki bit `00` ise 4 MiB sözlüklü ham LZMA2, `10` ise zlib, `01` ise Brotli (NOP 1.8.3) kullanılır. 1.8.5 sürümünde `11`, Brotli açıldıktan sonra ardışık XOR farklarının geri alınacağını bildirir. İlk bayt değişmez. Sonraki her bayt, ara bayt ile bir önceki özgün baytın XOR sonucudur. Kodlayıcı bunu PUSH bayt kanalında kullanabilir. Boş kanalın iki alanı da sıfırdır. Başlıktan sonra kanal yükleri aynı sırayla gelir. Açılmış kanal uzunlukları toplamı dosya uzunluğuna eşit olmalıdır.
+- **14** — Four ASCII bytes `NSL2`, one LZMA2 dictionary property byte, and one terminated raw LZMA2 stream. The dictionary is at most 16 MiB. No external dictionary is required.
+  Version 1.8.4 can also store little-endian ICU `CmnD` packages with the `NSI1` signature. The dictionary byte and LZMA2 stream follow the same rules. In the LZMA2 output, resources are ordered by data format, 16 KiB size bucket, and first alias. Positions in the table of contents reflect this order. The decoder restores physical order by first name and rewrites the positions. Record alignment padding and aliases sharing a position are preserved.
+  The `NSB1` signature introduced in 1.8.5 is followed by a one-byte transform code, a little-endian `uint32` intermediate length, and one Brotli stream except for code 129. The original file is at most 8 MiB, and the intermediate length is between 1 and the original length. The stream produces exactly the intermediate length in bytes. Excess input, premature termination, and results inconsistent with the original length are rejected.
+  - Code `1` means direct data. Values `2–64` specify record width `w`. In both cases, the intermediate length equals the original length. Column `j` contains positions `j, j+w, j+2w, …` of the original file. The decoder reads columns in increasing order starting at zero. No padding is added to the final incomplete record.
+  - Code `128` is used for NUL-free ASCII text with every line ending in LF. For each line, the low seven bits of the marker with its high bit set give the number of bytes to copy from the start of the previous line. The previous line's LF is excluded. The first line has a count of zero. The remaining bytes, with their high bits clear, follow until the next marker or end of stream. The decoder restores the LF byte. The remaining bytes cannot contain NUL or LF. Other transform codes are invalid.
+  - Code `129` is for multi-architecture Mach-O files containing two CPU families. The intermediate length equals the original length. First come the original big-endian `CA FE BA BE` header, the 32-bit architecture count (2–32), and the original 20-byte table entry for each architecture. Next come the length of the first compressed stream as a big-endian `uint32` and two independent Brotli streams. The second stream exactly fills the remaining space. Neither stream may be empty or larger than its corresponding raw region.
+    1. The CPU type in the table changes exactly once. Each start must follow the table and must not overlap the preceding slice. The declared size is at least 4096 bytes, and the slice remains within the file. Each slice also carries the padding up to the next start or end of file.
+    2. Slices in each CPU family are divided into 512 KiB stripes from their own starts. Stripes with the same index are placed consecutively in table order. Finished slices are skipped. Padding between the end of the table and the first slice is appended to the first family stream.
+    3. If the CPU type is 7 or `0x01000007`, each stripe is scanned from left to right. If five bytes fit, the first byte is `E8` or `E9`, and the fifth byte is `00` or `FF`, the first byte's position within the slice is added to the intervening little-endian three bytes modulo 2²⁴. Decoding subtracts the same value. When five bytes fit, each `E8` or `E9` advances the scan by five bytes even if the high byte is unsuitable for transformation. Otherwise the scan advances by one byte. No matches are searched for across stripes.
+  - Version 1.8.6 adds the `NSI2` signature for large ICU `CmnD` packages. The original length is 16–64 MiB and a multiple of 16. The payload is smaller than the original length. All numbers below are little-endian.
+    1. Four `uint16` values give the counts of other regions, `ResB`, `Dict`, and `cnvt` regions, in that order. The first group contains at least one region, and the other three groups together contain at least one. The total is at most 25,001. A position shared by multiple names is stored once. The 1.8.7 encoder may split key, text, and table fields of suitable `ResB` records into separate regions at 16-byte boundaries. The decoder uses the same position table.
+    2. For each region, its start position in the original file is written as a `uint32` in group order. The first position is zero. Positions must be unique, 16-byte aligned, and smaller than the file size. A region ends physically at the next start position. The last region ends at the end of the file. The header, table of contents, names, and padding bytes are also entirely within these regions.
+    3. Within each nonempty group, regions are concatenated in listed order. Bytes at even positions are stored first, followed by bytes at odd positions. Both sequences have length `h` and a piece count of `p = ceil(h / 3145728)`. In each sequence, `i` increases from zero. A piece extends from `floor(h × i / p)` to `floor(h × (i+1) / p)`, excluding the latter position.
+    4. Each piece is preceded by a `uint32` payload length. Zero means raw data of the calculated piece length. Other values must be smaller than the piece length and give the length of a single Brotli stream. The window is at most 22 bits. The decoder must consume all input bytes, produce exactly the expected number of bytes from each piece, and verify that no extra data remains after the last piece. Even and odd bytes are interleaved and regions are written to their original positions.
+- **15** — The classic representation is a single Brunsli stream. The decoder reconstructs the JPEG file structure, metadata, and coding details along with its DCT coefficients. The result must equal the length declared in the archive.
+  The 1.8.4 reader also decodes four independent JPEG stripes with the `NJS1` signature. Five little-endian `uint32` fields after the signature give the original scan header length in bytes, the position of the SOF height within the header, the original height, the length of the suffix after EOI, and restart marker usage (0 or 1). The next four pairs of `(decoded JPEG length, Brunsli length)` use little-endian `uint32` values. Four Brunsli streams follow the suffix bytes. The decoder checks that headers are identical except for the height field and checks the sum of stripe heights. It restores the height in the first header, concatenates each stripe's scan bytes in order, inserts `FF D7` between them if needed, and writes the original EOI and suffix. Each stripe is subject to a 64 MiB decoder memory estimate limit.
+  In 1.8.5, `NJS2` uses the same structure with six length pairs and six stripes. The decoder estimate per stripe cannot exceed one sixth of the total 256 MiB limit. Join points coincide with full-byte and MCU row boundaries. The encoder tries four stripes if the six stripes are too uneven in size. Version 1.8.6 attempts to distribute scan bytes evenly among stripes in both cases. Signatures for each stripe count remain unchanged.
+- **16** — First, the start and length of the original `glyf` table are written as two `uint32` values. Next come two `uint32` values for each of the 14 channels below. The first is the original channel length. The low 30 bits of the second give the stored length. If the top two bits are `00`, raw LZMA2 with a 4 MiB dictionary is used, `10` selects zlib, and `01` selects Brotli (NOP 1.8.3). In 1.8.5, `11` indicates that successive XOR differences are reversed after Brotli decoding. The first byte is unchanged. Each subsequent byte is the XOR of the intermediate byte and the preceding original byte. The encoder may use this for the PUSH byte channel. Both fields of an empty channel are zero. Channel payloads follow the header in the same order. The sum of decoded channel lengths must equal the file length.
 
-TrueType kanalları sırasıyla `glyf` dışındaki dosya baytları, 10 baytlık glif başlıkları, kontur uç indeksleri, komut uzunlukları, basit olmayan glif gövdeleri, özgün bayrak dizileri, X koordinatları, Y koordinatları, dolgu, komut kodları, değişken PUSH sayıları, PUSH baytları, PUSH sözcüklerinin yüksek baytları ve düşük baytlarıdır. Başlık ve uç indeksleri, kayıt içindeki bayt konumuna göre sütunlara ayrılır. `loca` tablosu özgün glif sınırlarını verir. Açıcı her kanaldan beklenen baytları tüketir ve boşluklar dahil özgün yerlerine yazar.
+The TrueType channels, in order, are file bytes outside `glyf`, 10-byte glyph headers, contour end indices, instruction lengths, non-simple glyph bodies, original flag sequences, X coordinates, Y coordinates, padding, opcodes, variable PUSH counts, PUSH bytes, high bytes of PUSH words, and low bytes of PUSH words. Headers and end indices are separated into columns by byte position within the record. The `loca` table gives the original glyph boundaries. The decoder consumes the expected bytes from each channel and writes them to their original locations, including gaps.
 
-## Küçük dosya grubu
+## Small-file group
 
-`S` baytını aşağıdaki başlık ve yük izler. Grup iç içe olamaz. Kök ve klasör kayıtları bu gruba giremez.
+The `S` byte is followed by the header and payload below. Groups cannot be nested. Root and directory records cannot enter this group.
 
-| Alan | Gösterim | Koşul |
+| Field | Representation | Condition |
 |---|---|---|
-| Grup yöntemi | `uint8` | 0, 1, 3, 5, 7 veya 10 |
-| Dosya sayısı | `uint16` | 2–4096 |
-| Açılmış satır verisi uzunluğu | `uint32` | En çok 1.048.576 bayt |
-| Yük uzunluğu | `uint32` | Pozitif ve açılmış satır verisi uzunluğunu aşmaz |
-| Yük | Bayt dizisi | Yukarıdaki yük uzunluğu kadar |
+| Group method | `uint8` | 0, 1, 3, 5, 7, or 10 |
+| File count | `uint16` | 2–4096 |
+| Decoded row data length | `uint32` | At most 1,048,576 bytes |
+| Payload length | `uint32` | Positive and no greater than the decoded row data length |
+| Payload | Byte sequence | The payload length above |
 
-Satır düzeninde her dosyanın ad uzunluğu (`uint8`), içerik uzunluğu (`uint16`), UTF-8 adı ve içeriği yazılır. Ad 1–255 bayt, içerik 0–4096 bayttır. Açılmış satır verisi uzunluğu, dosyaların ad ve içerik uzunlukları toplamına dosya başına üç bayt eklenerek bulunur.
+In row order, each file's name length (`uint8`), content length (`uint16`), UTF-8 name, and content are written. Names are 1–255 bytes and contents are 0–4096 bytes. The decoded row data length is the sum of all name and content lengths plus three bytes per file.
 
-Sütun düzeninde önce tüm uzunluk çiftleri satır sırasıyla yazılır. Sonra satırlar ad ve içerik uzunluklarının toplamına göre ayrılır. Aynı toplamı veren satırlar ilk görüldükleri sırayı korur. Farklı uzunlukların verisi de o uzunluğun ilk görüldüğü sırayla yazılır. Her uzunluk için satırdaki ad ve içerik yan yana konur. Önce tüm satırların ilk baytı, sonra ikinci baytı, ardından tüm kalan sütunlar yazılır. Uzunluk tablosu, çözülen her dosyayı özgün sırasına yerleştirmeye yeter.
+In column order, all length pairs are written first in row order. Rows are then separated by the sum of their name and content lengths. Rows with the same total retain their original order. Data for different lengths is written in the order in which each length first appeared. For each length, the name and content in each row are placed together. First the first byte of every row is written, then the second byte, and so on through all remaining columns. The length table is sufficient to place each decoded file in its original order.
 
-| Grup yöntemi | Yük |
+| Group method | Payload |
 |---|---|
-| 0 | Satır düzeninde özgün baytlar |
-| 1 veya 3 | Satır düzeninde sırasıyla zlib veya XZ |
-| 5 veya 7 | Sütun düzeninde sırasıyla zlib veya XZ |
-| 10 | Sütun düzenindeki bayt farklarına uygulanmış bzip2 |
+| 0 | Original bytes in row order |
+| 1 or 3 | zlib or XZ, respectively, in row order |
+| 5 or 7 | zlib or XZ, respectively, in column order |
+| 10 | bzip2 applied to byte differences in column order |
 
-Yöntem 10 tüm sütun gösteriminde, uzunluk tablosu dahil, her bayttan önceki baytı çıkarır ve sonucu mod 256 saklar. İlk bayttan sıfır çıkarılır. Açıcı bzip2 çıktısının mod 256 birikimli toplamını alır. Sıkıştırılmış yük tek bir akıştan oluşur. Eksik, fazla veya belirtilen uzunluğu aşan veri reddedilir.
+Method 10 subtracts the preceding byte from each byte of the entire column representation, including the length table, and stores the result modulo 256. Zero is subtracted from the first byte. The decoder takes the cumulative sum of the bzip2 output modulo 256. The compressed payload consists of a single stream. Missing, extra, or overlength data is rejected.
 
-Açıcı her dosyayı sıradan bir `F` kaydı gibi özete dahil eder. `S` başlığı, yükü ve kısa uzunluk alanları özete girmez. Normal ad denetimi, sıralama ve çıktı sınırları grup sınırlarında da geçerlidir. Grup, blok geçmişini okumaz veya değiştirmez. İstatistiklerdeki 12, gruplarda bulunan dosya sayısını belirtir. Blok yöntem numarası olarak kullanılmaz.
+The decoder includes each file in the digest as an ordinary `F` record. The `S` header, its payload, and the short length fields do not enter the digest. Normal name validation, ordering, and output limits also apply at group boundaries. The group neither reads nor changes block history. The value 12 in statistics denotes files in groups. It is not used as a block method number.
 
-Kodlayıcı aynı dizinde en az 16 uygun dosya varsa grubu dener. Grubun boyutunu önce tekil kayıtların asgari boyutuyla karşılaştırır. Sonuç kesin değilse dosyaları mevcut blok geçmişiyle ayrı ayrı kodlayabilir. Tekil kayıtlarla aynı boyutta veya daha büyük çıkan grubu kullanmaz. Sonraki dosyaların geçmişe başvuruları değişebildiği için bu karar yalnızca ilgili grubun boyutunu karşılaştırır.
+The encoder tries a group when at least 16 suitable files are in the same directory. It first compares the group size with the minimum size of the individual records. If the result is inconclusive, it may encode the files separately using the current block history. It does not use a group that is as large as or larger than the individual records. Since later files' history references can change, this decision compares only the size of the group in question.
 
-## Blok kaydı
+## Block record
 
-Her kayıtta `uint8 yöntem`, `uint32 yük_uzunluğu` ve bu uzunlukta yük bulunur. Yük, bloğun özgün uzunluğunu aşamaz. Açıcı her kaydın dosya uzunluğundan türetilen tam sayıda bayt ürettiğini doğrular.
+Each record contains a `uint8` method, a `uint32` payload length, and a payload of that length. The payload cannot exceed the block's original length. The decoder verifies that each record produces exactly the number of bytes derived from the file length.
 
-| Yöntem | Yük |
+| Method | Payload |
 |---:|---|
-| 0 | Özgün baytlar |
-| 1 | zlib çerçevesinde tek DEFLATE akışı |
-| 2 | Tek bzip2 akışı |
-| 3 | Tek XZ akışı, kodlayıcı LZMA2 kullanır |
-| 4 | Aşağıdaki sayısal gösterim |
-| 5 | zlib çerçevesinde yöntem 4'ün yükü |
-| 6 | Boş olmayan motif. Özgün uzunluğa ulaşıncaya kadar tekrarlanır ve son kopya gerekirse kesilir. |
-| 7 | zlib çerçevesinde aşağıdaki tablo gösterimi |
-| 8 | bzip2 içinde bayt basamaklarına ayrılmış birinci farklar |
-| 9 | bzip2 içinde türe ve uzunluğa göre gruplandırılmış ikili kayıtlar (NOP 1.1) |
-| 10 | Gömülü Base64 alanlarını ikili biçimde saklayan bağımsız blok (NOP 1.3) |
-| 11 | Ondalık basamakları ve onaltılık alanları ayıran metin bloğu (NOP 1.5) |
-| 13 | Dosya boyunca XOR kuralları (1.7) veya NPQ1 sayısal kayıtları (1.8.7) |
-| 14 | Bağımsız LZMA2 dosyası, dönüşümlü Brotli akışı veya paralel kaynak tabloları ve ikili dilimler (NOP 1.8.7) |
-| 15 | Brunsli ile yeniden paketlenmiş JPEG (NOP 1.8) |
-| 16 | Kanallara ayrılmış TrueType (NOP 1.8) |
-| 252 | İkili veri ile Base64 metni arasında dönüşüm ve yeni baytlar (NOP 1.2) |
-| 253 | Önceki bloklardan ortak parçalar ve yeni baytlar (NOP 1.2) |
-| 254 | Önceki bir bloktan fark kaydı |
-| 255 | Aynı uzunlukta önceki bloğun `uint8` yuva numarası |
+| 0 | Original bytes |
+| 1 | One DEFLATE stream in a zlib frame |
+| 2 | One bzip2 stream |
+| 3 | One XZ stream; the encoder uses LZMA2 |
+| 4 | Numeric representation below |
+| 5 | Method 4 payload in a zlib frame |
+| 6 | Nonempty pattern. Repeated to the original length, with the final copy truncated if needed. |
+| 7 | Table representation below in a zlib frame |
+| 8 | First differences separated into byte planes inside bzip2 |
+| 9 | Binary records grouped by type and length inside bzip2 (NOP 1.1) |
+| 10 | Independent block storing embedded Base64 fields as binary data (NOP 1.3) |
+| 11 | Text block separating decimal digits and hexadecimal fields (NOP 1.5) |
+| 13 | File-wide XOR rules (1.7) or NPQ1 numeric records (1.8.7) |
+| 14 | Independent LZMA2 file, transformed Brotli stream, or parallel resource tables and binary slices (NOP 1.8.7) |
+| 15 | JPEG repacked with Brunsli (NOP 1.8) |
+| 16 | TrueType separated into channels (NOP 1.8) |
+| 252 | Conversion between binary data and Base64 text with new bytes (NOP 1.2) |
+| 253 | Shared segments from previous blocks and new bytes (NOP 1.2) |
+| 254 | Difference record against a previous block |
+| 255 | `uint8` slot number of a previous block of the same length |
 
-32 yuvalı geçmiş arşiv başında boştur. Dosya çerçeveleri (13–16) ve yöntem 255 dışındaki her çözümlenmiş blok sıradaki yuvaya yerleşir. İlk yuva 0, 31'den sonraki yuva yine 0'dır. Yöntem 255 pencereyi ilerletmez.
+The 32-slot history is empty at the start of the archive. File frames (13–16) and every decoded block except method 255 are placed in the next slot. The first slot is 0, and the slot after 31 is 0 again. Method 255 does not advance the window.
 
-Fark kaydının ilk iki baytı temel yuva ve şema kimliğidir. Şema 0'da kalan yük, temel blokla XOR yapılacak tam uzunlukta farkın zlib akışıdır. Şema 1'de `boşluk, uzunluk, yeni_baytlar` üçlüleri yük bitene dek okunur. Boşluk önceki değişikliğin bitişinden sayılır, ilk bitiş sıfırdır. Boşluk ve pozitif uzunluk en çok üçer baytlık işaretsiz LEB128 değerleridir. Değişmeyen baytlar temel bloktan alınır.
+The first two bytes of a difference record are the base slot and schema ID. In schema 0, the remaining payload is a zlib stream of the full-length difference to be XORed with the base block. In schema 1, triples of `gap, length, new_bytes` are read until the payload ends. The gap is measured from the end of the preceding change; the initial end is zero. The gap and positive length are unsigned LEB128 values of at most three bytes each. Unchanged bytes come from the base block.
 
-## Yöntem 11 için metin alanları
+## Text fields for method 11
 
-İlk dört bayt, küçük uçlu işaretsiz sayı olarak iskelet uzunluğudur. Geri kalanı 1 MiB sözlüklü tek bir ham LZMA2 akışıdır. Açılan akış iskelet, basamak grupları ve ikili özetlerden oluşur. Özgün boyut n ise bu akış en fazla `n + floor(n/4)` bayt olabilir. Uzunluklar, akış sonu ve basamakların ASCII 0–9 aralığında olması kontrol edilir.
+The first four bytes give the skeleton length as a little-endian unsigned number. The rest is a single raw LZMA2 stream with a 1 MiB dictionary. The decoded stream consists of the skeleton, digit groups, and binary digests. For original size n, this stream can be at most `n + floor(n/4)` bytes. Lengths, end of stream, and the ASCII 0–9 range of digits are checked.
 
-İskelette 0, 1 ve 2 işaretleri sırasıyla 64, 32 ve 40 karakterlik küçük harfli onaltılık metinleri temsil eder. İkili veri bu işaretlerin iskeletteki sırasını izler. 14–30 işaretleri, işaret değerinden 10 çıkarılarak bulunan genişlikteki ondalık alanları temsil eder. Gruplar genişliğe göre artan sıradadır. Her grup önce tüm ilk basamakları, sonra tüm ikinci basamakları içerir ve bu şekilde devam eder. Baştaki sıfırlar korunur. Diğer iskelet baytları aynen kopyalanır.
+In the skeleton, markers 0, 1, and 2 represent lowercase hexadecimal text of 64, 32, and 40 characters, respectively. The binary data follows the order of these markers in the skeleton. Markers 14–30 represent decimal fields whose width is the marker value minus 10. Groups are in increasing width order. Each group contains all first digits, then all second digits, and so on. Leading zeros are preserved. Other skeleton bytes are copied unchanged.
 
-## Şifreli dış çerçeve v2
+## Encrypted outer frame v2
 
-Başlık, beş bayt `4e 4f 50 1a 02` ve rastgele üretilen 32 bayt tuzdan oluşur. NFC ile normalleştirilmiş parola UTF-8 olarak kodlanır. [scrypt](https://www.rfc-editor.org/rfc/rfc7914) parametreleri `N=131072, r=8, p=1, dkLen=32` olarak sabittir. scrypt tuz girdisi başlığın 37 baytının tamamıdır.
+The header consists of five bytes `4e 4f 50 1a 02` and 32 randomly generated salt bytes. The NFC-normalized password is encoded as UTF-8. The [scrypt](https://www.rfc-editor.org/rfc/rfc7914) parameters are fixed at `N=131072, r=8, p=1, dkLen=32`. The scrypt salt input is all 37 bytes of the header.
 
-İçeride dosya adları ve son SHA-256 dahil eksiksiz bir v1 arşivi yer alır. Açık veri 1 MiB parçalara ayrılır. Son parça 1–1048576 bayttır. Her kayıt şifreli baytlar ve 16 bayt kimlik doğrulama etiketi içerir. Kayıt sayısı ve son kaydın uzunluğu fiziksel boyuttan hesaplanır.
+Inside is a complete v1 archive, including file names and the final SHA-256. Plaintext is divided into 1 MiB pieces. The final piece is 1–1048576 bytes. Each record contains ciphertext and a 16-byte authentication tag. The record count and final record length are calculated from the physical size.
 
-- Sıfırdan başlayan kayıt numarası **büyük uçlu** 11 bayttır. Son kayıtta 1, diğerlerinde 0 olan bir bayt eklenerek 12 baytlık nonce elde edilir.
-- Her kaydın anahtarı, scrypt çıktısı anahtar alınarak `ASCII("NOP2 frame") || nonce` üzerinden hesaplanan HMAC-SHA256 değeridir.
-- [AES-256-GCM](https://www.pycryptodome.org/src/cipher/modern) her kayıt için bu anahtar ve nonce ile çalışır. Ek doğrulanan veri (AAD) tam başlıktır. Doğrulanamayan kayıtlar reddedilir. Son kayıt işaretinin sayaçla birleştirilmesinde [age akış tasarımından](https://age-encryption.org/v1) yararlanılmıştır. NOP ayrı bir biçimdir.
-- Dış dosya adı, boyut, şifreleme kullanıldığı ve varsa onarım dosyası görünür. Onarım verisi şifreli arşivden üretilir. Dizin ve sürüm farkı şifreli arşivlere uygulanmaz.
+- The zero-based record number is 11 bytes in **big-endian** order. A byte containing 1 for the final record or 0 for all others is appended to obtain a 12-byte nonce.
+- Each record's key is the HMAC-SHA256 of `ASCII("NOP2 frame") || nonce`, using the scrypt output as the key.
+- [AES-256-GCM](https://www.pycryptodome.org/src/cipher/modern) uses this key and nonce for each record. The full header is the additional authenticated data (AAD). Records that cannot be authenticated are rejected. Combining the final-record marker with the counter draws on the [age stream design](https://age-encryption.org/v1). NOP is a separate format.
+- The outer file name, size, use of encryption, and any repair file are visible. Repair data is generated from the encrypted archive. Directory and version-delta operations do not apply to encrypted archives.
 
-## Yöntem 10 için gömülü veriler
+## Embedded data for method 10
 
-Yük `uint8 iç_yöntem`, `uint32 gövde_uzunluğu` ve kodlanmış gövdeden oluşur. İç yöntem yalnızca 0, 1 veya 3 olabilir. Açılan gövde tam bildirilen uzunlukta olmalı ve özgün blok boyunu aşmamalıdır. Önceki bloklara başvuru yapılmaz.
+The payload consists of `uint8 inner_method`, `uint32 body_length`, and the encoded body. The inner method can only be 0, 1, or 3. The decoded body must have exactly the declared length and must not exceed the original block size. No previous blocks are referenced.
 
-Gövde, 1–256 arasında bir `uint16 alan_sayısı` ile başlar. Her alan için sırasıyla `uint32 boşluk`, `uint32 n`, `boşluk` bayt düz veri ve `n` bayt ikili veri bulunur. `n` en az 96'dır. Açıcı düz veriyi kopyalar, ardından ikili veriyi RFC 4648 bölüm 4'teki standart alfabe ve `=` dolgusuyla, satır sonu eklemeden Base64 olarak yazar. Son alandan sonra kalan baytlar olduğu gibi kopyalanır. Hiçbir ara adım giriş veya çıkış sınırını aşamaz. Sonuç tam olarak özgün blok uzunluğunda olmalıdır.
+The body starts with a `uint16 field_count` from 1 to 256. Each field contains, in order, `uint32 gap`, `uint32 n`, `gap` bytes of plain data, and `n` bytes of binary data. `n` is at least 96. The decoder copies the plain data, then writes the binary data as Base64 using the standard alphabet in RFC 4648 section 4 and `=` padding, without line breaks. After the last field, remaining bytes are copied unchanged. No intermediate step may exceed the input or output bounds. The result must equal the original block length exactly.
 
-## Yöntem 252 için komut akışı
+## Command stream for method 252
 
-Başlık bir `uint8` gösterim ve 1–256 arası `uint16` komut sayısıdır. Her komutta `uint8 etiket`, ardından üç `uint32` değer sırasıyla boşluk, kaynak ofseti ve pozitif ikili bayt sayısı `n` bulunur. Komutların ardından yeni baytlar gelir. Gösterim 0 bunları ham, 1 tek zlib akışı içinde saklar.
+The header contains a `uint8` representation and a `uint16` command count from 1 to 256. Each command contains a `uint8` tag followed by three `uint32` values: gap, source offset, and positive binary byte count `n`. New bytes follow the commands. Representation 0 stores them raw; 1 stores them in a single zlib stream.
 
-Açıcı her komutun önce boşluk kadar yeni baytını yazar. Etiket 0–31 ise bu yuvadan ofsette başlayan `n` baytı standart dolgulu Base64'e çevirir. Etiket 32–63 ise etiket eksi 32 numaralı yuvadan aynı ofsette `4 × ceil(n/3)` baytı Base64 olarak çözer. İkinci durumda sonuç tam `n` bayt olmalı, geri kodlama kaynak metni aynen üretmelidir. Son komuttan sonra kalan yeni baytlar yazılır. Yuva aralıkları ve toplam çıktı boyu denetlenir.
+For each command, the decoder first writes the specified gap of new bytes. If the tag is 0–31, it converts `n` bytes starting at the offset in that slot to standard padded Base64. If the tag is 32–63, it decodes `4 × ceil(n/3)` bytes as Base64 from the same offset in slot tag minus 32. In the second case, the result must be exactly `n` bytes and re-encoding must reproduce the source text exactly. After the last command, the remaining new bytes are written. Slot ranges and total output size are checked.
 
-## Yöntem 253 için komut akışı
+## Command stream for method 253
 
-İlk bayt gösterimi belirler. `0` kalan baytları doğrudan komut akışı olarak alır. `1` kalan baytları tek bir zlib akışı olarak çözer. `2` ilk bayttan sonra bir `uint8` sözlük yuvası ve hazır sözlük kullanan tek bir zlib akışı içerir. `FDICT` bayrağı zorunludur. zlib sözlük kimliğini denetler. Bütün gösterimlerde çözümlenmiş komut akışının uzunluğu özgün blok boyutunu aşamaz. Zlib akışından sonra fazladan bayt kabul edilmez.
+The first byte selects the representation. `0` takes the remaining bytes directly as the command stream. `1` decodes the remaining bytes as one zlib stream. `2` contains a `uint8` dictionary slot after the first byte and a single zlib stream using the prepared dictionary. The `FDICT` flag is required. zlib checks the dictionary ID. In all representations, the decoded command stream cannot exceed the original block size. Extra bytes after the zlib stream are rejected.
 
-Gösterim 2'nin sözlüğü belirtilen dolu geçmiş yuvasından elde edilir. Yuvanın uzunluğu `L ≤ 32768` ise tüm baytlar kullanılır. Daha büyük yuvalarda `i = 0..31` sırasıyla, `floor(i × (L − 1024) / 31)` konumundan başlayan 1.024'er bayt birleştirilir. Sözlük arşivden türetilir.
+The dictionary for representation 2 is derived from the specified occupied history slot. If the slot length is `L ≤ 32768`, all bytes are used. For larger slots, 1,024 bytes starting at `floor(i × (L − 1024) / 31)` are concatenated for `i = 0..31` in order. The dictionary is derived from the archive.
 
-| Bir baytlık etiket | Arkasından gelen alanlar | Üretilen baytlar |
+| One-byte tag | Following fields | Bytes produced |
 |---|---|---|
-| 0–31 | Başlangıç, uzunluk | Etiket numaralı dolu yuvadaki aralık |
-| 32 | Uzunluk, belirtilen sayıda yeni bayt | Yeni baytların kendisi |
+| 0–31 | Start, length | Range in the occupied slot identified by the tag |
+| 32 | Length, specified number of new bytes | The new bytes themselves |
 
-Başlangıç sıfırdan sayılan mutlak konumdur. Başlangıç ve pozitif uzunluk en çok üçer baytlık işaretsiz LEB128 değerleridir. Komutlar akış sonuna kadar sırayla uygulanır. En fazla 1.025 komut ve en az bir yuvadan kopya gerekir. Her aralık kendi kaynağı içinde kalmalı ve üretilen toplam özgün blok boyutuna eşit olmalıdır. Birden fazla yuvadan, farklı uzunluktaki bloklardan ve aynı yuvanın farklı konumlarından veri alınabilir. Çıktı ancak tüm komutlar tamamlandıktan sonra geçmişe katılır.
+Start is a zero-based absolute position. Start and positive length are unsigned LEB128 values of at most three bytes each. Commands are applied in order until the end of the stream. At most 1,025 commands and at least one copy from a slot are required. Each range must remain within its source, and the total produced must equal the original block size. Data may be taken from multiple slots, blocks of different lengths, and different positions in the same slot. Output enters history only after all commands are complete.
 
-## Tür ve uzunluk başlıklı ikili kayıtlar
+## Binary records with type and length headers
 
-Yöntem 9, her kaydı iki baytlık tür ve iki baytlık veri uzunluğuyla başlayan akışlar içindir. Tek bzip2 akışı açıldıktan sonraki alanlar sırayla şöyledir.
+Method 9 is for streams in which each record starts with a two-byte type and a two-byte data length. After decoding the single bzip2 stream, the fields appear in this order.
 
-| Alan | Kodlama |
+| Field | Encoding |
 |---|---|
-| Başlık | `uint16` grup sayısı (1–256), ardından üç `uint32` değer olarak kayıt sayısı, önek uzunluğu, sonek uzunluğu |
-| Sözlük | Grup başına özgün 4 baytlık tür ve uzunluk başlığı |
-| Kenar verileri | Özgün önek, ardından özgün sonek |
-| Kayıt sırası | Her kayıt için bir bayt, sözlükte sıfırdan başlayan grup numarası |
-| Kayıt gövdeleri | Sözlük sırasıyla her grubun kayıt gövdeleri. 1–256 bayt genişliğinde gövdeler aynı konumdaki baytlar yan yana gelecek şekilde yazılır. Daha genişleri kayıt sırasında kalır. Sıfır uzunluklu grubun gövde verisi yoktur. |
+| Header | `uint16` group count (1–256), followed by three `uint32` values for record count, prefix length, and suffix length |
+| Dictionary | Original 4-byte type and length header per group |
+| Edge data | Original prefix, followed by original suffix |
+| Record order | One byte per record, the zero-based group number in the dictionary |
+| Record bodies | Record bodies for each group in dictionary order. Bodies 1–256 bytes wide are written with bytes at the same position adjacent. Wider bodies remain in record order. A zero-length group has no body data. |
 
-Açıcı kayıt sırasından grup başına kayıt sayısını hesaplar, her grubun bayt konumlarını eski düzene getirir, sonra kayıt sırasını izleyerek dört başlık baytını ve ilgili gövdeyi birleştirir. Önek ve sonek özgün yerlerine döner. Açılmış blok uzunluğu `önek + sonek + 4 × kayıt_sayısı + tüm_kayıt_gövdeleri` olmalıdır.
+The decoder calculates the record count per group from the record order, restores each group's byte positions, then combines the four header bytes and corresponding body in record order. The prefix and suffix return to their original positions. The decoded block length must be `prefix + suffix + 4 × record_count + all_record_bodies`.
 
-## Sayısal gösterim
+## Numeric representation
 
-İlk iki bayt kelime genişliğini (`1, 2, 4, 8` bayt) ve kanal sayısını (`1, 2, 3, 4, 8`) bildirir. Özgün bloktaki tam kelimeler kanal numarası dönüşümlü artacak biçimde sıralanır. Yükte ise her kanalın akışı tek parça olarak kanal sırasıyla yazılır. Bloğun sonunda tam kelime oluşturmayan özgün baytlar en sona kopyalanır.
+The first two bytes specify the word width (`1, 2, 4, 8` bytes) and channel count (`1, 2, 3, 4, 8`). Complete words in the original block are assigned to channels in increasing round-robin order. In the payload, each channel's stream is written as one piece in channel order. Original bytes at the end of the block that do not form a complete word are copied to the end.
 
-| Kanal etiketi | İçerik |
+| Channel tag | Contents |
 |---:|---|
-| 0 | Sabit değer |
-| 1 | Başlangıç değeri ve sabit birinci fark |
-| 2 | Başlangıç değeri, ilk birinci fark ve sabit ikinci fark |
-| 3 | Başlangıç değeri ve paketlenmiş birinci farklar |
-| 4 | Başlangıç değeri, ilk birinci fark ve paketlenmiş ikinci farklar |
+| 0 | Constant value |
+| 1 | Initial value and constant first difference |
+| 2 | Initial value, initial first difference, and constant second difference |
+| 3 | Initial value and packed first differences |
+| 4 | Initial value, initial first difference, and packed second differences |
 
-Başlangıç değerleri ve model katsayıları seçilen kelime genişliğindedir. Yeniden kurmada toplama `2^(8 × genişlik)` modülünde yapılır. Etiket 2'de ilk artış ilk birinci farktır. Bu artış sonraki her adımda sabit ikinci fark kadar değişir.
+Initial values and model coefficients use the selected word width. Reconstruction uses addition modulo `2^(8 × width)`. For tag 2, the initial increment is the first difference. This increment changes by the constant second difference at each subsequent step.
 
-Paketlenmiş farklar ikiye tümleyen işaretli değerler olarak yorumlanır ve en çok 64 farklık gruplara ayrılır. Her grup önce en küçük farkı ZigZag ve işaretsiz LEB128 ile yazar. Sonraki bayt bit genişliğidir. Her farkın en küçükten sapması bu kadar bit tutar. İlk sapma en düşük bitlerden başlar ve yüksek uçtaki son dolgu bitleri sıfırdır. Bit genişliği sıfırsa tüm farklar gruptaki en küçük değere eşittir.
+Packed differences are interpreted as signed two's-complement values and divided into groups of at most 64 differences. Each group first writes the minimum difference using ZigZag and unsigned LEB128. The next byte is the bit width. Each difference's deviation from the minimum occupies that many bits. The first deviation starts at the least significant bits, and the final high padding bits are zero. If the bit width is zero, all differences equal the minimum in the group.
 
-Yöntem 8'de bzip2 akışı özgün bloktan tam iki bayt daha uzun bir gösterime açılır. İlk iki bayt yöntem 4'teki kelime genişliği ve kanal sayısıdır. Ardından her kanal için ilk değer ve ZigZag kodlu işaretli modüler birinci farklar gelir. Bir kanalın farklarının önce en düşük anlamlı baytları, sonra sıradaki basamakları yazılır. Her basamakta kanaldaki kelime sayısından bir eksik bayt bulunur. Kanallar tamamlanınca özgün bloğun sonundaki eksik kelime baytları doğrudan eklenir.
+In method 8, the bzip2 stream decodes to a representation exactly two bytes longer than the original block. The first two bytes are the word width and channel count from method 4. Each channel then contains its initial value and ZigZag-encoded signed modular first differences. For each channel, the least significant bytes of the differences are written first, followed by the next byte planes. Each plane contains one fewer byte than the number of words in the channel. Once the channels are complete, the incomplete word bytes at the end of the original block are appended directly.
 
-## Tablo gösterimi
+## Table representation
 
-zlib açıldıktan sonra başlık sırasıyla ayraç (`uint8`), sütun sayısı (`uint8`), satır sayısı, önek ve sonek uzunluğunu (üç `uint32`) içerir. Önek ve sonek baytları başlığı izler. Ayraç sekme, virgül, dik çizgi, noktalı virgül veya boşluktur. Gövde 2–32 sütun, en az 8 satır ve en fazla 65.536 hücre içerir.
+After zlib decoding, the header contains, in order, the delimiter (`uint8`), column count (`uint8`), row count, prefix length, and suffix length (three `uint32` values). The prefix and suffix bytes follow the header. The delimiter is tab, comma, vertical bar, semicolon, or space. The body contains 2–32 columns, at least 8 rows, and at most 65,536 cells.
 
-Her sütun `uint8 etiket`, `uint32 uzunluk` ve yükten oluşur. Etiket 0'da hücreler LF ile birleştirilmiş özgün baytlardır. Etiket 1 ve 2'de yük kelime genişliği (`uint8`), sütun tabanı (işaretli `int64`) ve tek sayısal kanal içerir. Hücre, çözülen işaretsiz değerin sütun tabanıyla toplamının standart ondalık ASCII yazımıdır. Etiket 2 her hücrenin sonuna ayrıca CR ekler. Her satırın hücreleri ayraçla, satırlar LF ile birleştirilir. Önek ve sonek bu orta bölümün iki yanına olduğu gibi yerleştirilir.
+Each column consists of a `uint8` tag, `uint32` length, and payload. For tag 0, cells are original bytes joined by LF. For tags 1 and 2, the payload contains the word width (`uint8`), column base (signed `int64`), and a single numeric channel. A cell is the standard decimal ASCII representation of the decoded unsigned value plus the column base. Tag 2 also appends CR to each cell. Cells in each row are joined by the delimiter, and rows are joined by LF. The prefix and suffix are placed unchanged on either side of this middle section.
 
-## İsteğe bağlı .nopi hızlı erişim dizini
+## Optional .nopi random-access index
 
-Dizin imzası `4e 4f 50 49 1a 01` ve arşiv uzunluğu (`uint64`) yazılır. Ardından NOP imzasından başlayarak ağaç ve dosya üstverileri aynen gelir. Her blok başlığı ve yükü yerine 41 bayt yazılır. Alanlar sırasıyla yöntem (`uint8`), sıkıştırılmış yük uzunluğu (`uint32`), bu bloğu çözerken okunan geçmiş yuvalarının bit maskesi (`uint32`) ve sıkıştırılmış yükün 32 bayt SHA-256 özetidir. En düşük bit yuva 0'dır. Her dosyanın blokları sonunda açılmış içeriğinin SHA-256 özeti gelir. Son 64 bayt, arşivin son özeti ve dizinde o ana dek yazılan tüm baytların SHA-256 özetidir.
+The index signature `4e 4f 50 49 1a 01` and archive length (`uint64`) are written first. The tree and file metadata then follow unchanged, starting with the NOP signature. Each block header and payload is replaced by 41 bytes. The fields are, in order, the method (`uint8`), compressed payload length (`uint32`), bit mask of history slots read while decoding this block (`uint32`), and 32-byte SHA-256 digest of the compressed payload. The least significant bit is slot 0. The SHA-256 digest of each file's decoded contents follows its blocks. The final 64 bytes are the archive's final digest and the SHA-256 digest of all index bytes written so far.
 
-Yöntem 13–16 için dizinde tek bir 41 baytlık kayıt bulunur. Geçmiş maskesi sıfırdır ve kayıt dosya boyutunun tamamını temsil eder. İçerik özeti çözülen tüm baytlar üzerinden hesaplanır.
+For methods 13–16, the index contains a single 41-byte record. The history mask is zero, and the record represents the entire file size. The content digest is calculated over all decoded bytes.
 
-Gruplar için `S`, özgün 11 baytlık grup başlığı ve yükün SHA-256 özeti yazılır. Ardından her dosya için sırasıyla ad uzunluğu (`uint8`), adın UTF-8 baytları ve içerik uzunluğu (`uint16`) gelir. Grubun geçmiş bağımlılığı yoktur. Bu dosyalara ayrı içerik özeti yazılmaz. Dizinli çıkarma seçilen grubun başlığını ve yük özetini, ardından açılan üyenin adını ve boyutunu kontrol eder.
+For groups, `S`, the original 11-byte group header, and the SHA-256 digest of the payload are written. For each file, the name length (`uint8`), UTF-8 name bytes, and content length (`uint16`) follow in order. The group has no history dependencies. No separate content digest is written for these files. Indexed extraction checks the selected group's header and payload digest, then the decoded member's name and size.
 
-Açıcı blok konumlarını ağaç ve uzunluklardan türetir. Seçilen dosyadan geriye doğru tarayarak her gerekli yuvaya en son yazan bloğu ve onun bağımlılıklarını işaretler. Gereken bloklar özgün yuva sırasına göre çözülür. Dizin, tam doğrulama sonrasında yerel olarak üretilmelidir. Seçimli okuma, atlanan yüklerin güncel durumunu doğrulamaz.
+The decoder derives block positions from the tree and lengths. It scans backward from the selected file, marking the block that most recently wrote each required slot and that block's dependencies. Required blocks are decoded in their original slot order. The index should be generated locally after full verification. Selective reading does not verify the current state of skipped payloads.
 
-## Telefon yedeği
+## Phone backup
 
-Kökü dizin olan normal bir NOP arşividir. İlk dosya `manifest.tsv`, diğerleri `u-<sha256>` adında benzersiz nesnelerdir. UTF-8 bildirimin ilk satırı `NOP-MEDIA<TAB>1` değerini taşır. Sonraki satırlar klasörler için `D<TAB>yol`, dosyalar için `F<TAB>yol<TAB>boyut<TAB>sha256` olarak yazılır. Satır sonu LF, yol ayracı `/`, boyut ondalık ve özet 64 küçük harfli onaltılık rakamdır. Üst klasör alt girdilerinden önce bildirilir.
+This is a normal NOP archive with a directory root. The first file is `manifest.tsv`; the others are unique objects named `u-<sha256>`. The first line of the UTF-8 manifest is `NOP-MEDIA<TAB>1`. Subsequent lines are `D<TAB>path` for directories and `F<TAB>path<TAB>size<TAB>sha256` for files. Line endings are LF, the path separator is `/`, size is decimal, and the digest is 64 lowercase hexadecimal digits. A parent directory is listed before its children.
 
-Bildirimin üst sınırı 64 MiB'dır. Her ad tekil, her nesnenin dosya boyutu ve açılmış SHA-256 özeti bildirimle tutarlı olmalıdır. Kopyalar dahil toplam boyut ve girdi sayısına çıkarma sınırları uygulanır. `media restore` özgün adları yeniden kurar. Genel `x` komutu bildirimi ve nesneleri olduğu gibi açar.
+The manifest is limited to 64 MiB. Each name must be unique, and each object's file size and decoded SHA-256 digest must agree with the manifest. Extraction limits apply to the total size and entry count, including copies. `media restore` restores the original names. The general `x` command extracts the manifest and objects as stored.
 
-### JPEG sürümlerini paylaşan bildirim
+### Manifest sharing JPEG versions
 
-Sürüm 2'de ilk satır `NOP-MEDIA<TAB>2` olur. `D` ve `F` satırları aynıdır. Sonlarında her grup için bir `J<TAB>özet:uzunluk<TAB>özet:uzunluk…` satırı yer alır. Her alan bir `F` özetini ve o dosyadan saklanan önekin bayt sayısını belirtir. Uzunluk başında sıfır olmayan pozitif ondalık tamsayıdır. Grupta kesin artan sırayla 2–256 farklı özet yer alır. Bir özet en fazla bir grupta bulunabilir. Aynı dosyanın birden çok yolu aynı özete başvurabilir.
+In version 2, the first line is `NOP-MEDIA<TAB>2`. The `D` and `F` lines are unchanged. At the end, each group has a line of the form `J<TAB>digest:length<TAB>digest:length…`. Each field identifies an `F` digest and the number of bytes in the prefix stored from that file. The length is a positive decimal integer with no leading zeros. A group contains 2–256 distinct digests in strictly increasing order. A digest can appear in at most one group. Multiple paths to the same file may reference the same digest.
 
-Grup üyelerinin `u-` nesnelerinin yerine `p-<gruptaki ilk özet>` dosyası yazılır. İçinde satırdaki sırayla önekler, ardından ortak son bölüm vardır. Her üyenin dosya uzunluğu eksi önek uzunluğu aynı ve en az 8192 bayt olmalıdır. Öneklerin toplamı en çok 1 MiB, grup nesnesi en çok 16 MiB olabilir. Her dosya kendi öneki ve ortak son bölümle yeniden oluşturulup `F` özetiyle doğrulanır. Grupta olmayan dosyalar sürüm 1'deki gibi saklanır. Grup bulunmadığında kodlayıcı sürüm 1 yazar.
+In place of the members' `u-` objects, a file named `p-<first digest in group>` is written. It contains the prefixes in line order, followed by the common suffix. Each member's file length minus its prefix length must be the same and at least 8192 bytes. The prefixes may total at most 1 MiB, and the group object may be at most 16 MiB. Each file is reconstructed from its own prefix and the common suffix and verified against its `F` digest. Files outside a group are stored as in version 1. When no group is found, the encoder writes version 1.
 
-Kodlayıcı JPEG işaretçilerini izler. İlk tarama başlangıcı (SOS) ve dosya sonuna kadar tüm baytlar ortak kısma girer. Önceki başlıklar, renk tabloları ve yön bilgisi özgün haliyle korunur. Görüntü çözümleme ve tekrar kodlama gerekmez. İçerik özeti bildirim ve saklanan nesnelerin ağacını kapsar, dolayısıyla aynı kaynakların iki ayrı bildirim biçimindeki NOP özetleri farklı olabilir.
+The encoder follows JPEG markers. The first start of scan (SOS) and all bytes through end of file enter the common part. Earlier headers, color tables, and orientation information are preserved in their original form. Image decoding and re-encoding are unnecessary. The content digest covers the manifest and the tree of stored objects, so NOP digests for the same sources in two different manifest formats may differ.
 
-## Sürümler arası güncelleme (.nopd v1)
+## Cross-version update (.nopd v1)
 
-Taban ve hedef arşivlerin boyutları ve özetleri sıkıştırılmış `.nop` dosyalarının tamamı üzerinden alınır. Aynı içerikten başka ayarlarla üretilen bir arşiv taban olarak kullanılamayabilir.
+Base and target archive sizes and digests are calculated over the entire compressed `.nop` files. An archive produced from the same content with different settings may not be usable as the base.
 
-| Sıra | Biçim |
+| Order | Format |
 |---|---|
-| Başlık | `4e 4f 50 44 1a 01`, `uint64 taban_boyu`, 32 bayt taban SHA-256, `uint64 hedef_boyu` |
-| Komutlar | `uint8 tür`, `uint32 n`, ardından aşağıda belirtilen alan |
-| Hedef özeti | 32 bayt hedef SHA-256 |
-| Güncelleme özeti | Önceki tüm `.nopd` baytlarının 32 bayt SHA-256 özeti, ardından dosya sonu |
+| Header | `4e 4f 50 44 1a 01`, `uint64 base_size`, 32-byte base SHA-256, `uint64 target_size` |
+| Commands | `uint8 type`, `uint32 n`, followed by the field specified below |
+| Target digest | 32-byte target SHA-256 |
+| Update digest | 32-byte SHA-256 of all preceding `.nopd` bytes, followed by end of file |
 
-Tür 0 için takip eden `n` bayt doğrudan hedefe eklenir. Tür 1 için bir `uint64 ofset` okunur, tabandan bu mutlak ofsetten itibaren `n` bayt kopyalanır. Başka tür kabul edilmez. `1 ≤ n ≤ 1 MiB` olmalıdır. Kopyalar için en az 64 bayt gerekir ve aralık tabanın içinde kalmalıdır. İki ardışık tür 0 komutundan ilki 1 MiB uzunluğunda olmalıdır. Komutlar hedef boyu tamamlandığında sona erer ve onu aşamaz. `apply` tabanı ve oluşan yeni arşivi ayrıca NOP okuyucusuyla doğrular.
+For type 0, the following `n` bytes are appended directly to the target. For type 1, a `uint64 offset` is read and `n` bytes are copied from that absolute offset in the base. No other types are accepted. `1 ≤ n ≤ 1 MiB` is required. Copies require at least 64 bytes and the range must remain within the base. Of two consecutive type 0 commands, the first must be 1 MiB long. Commands end when the target size is reached and cannot exceed it. `apply` also verifies the base and resulting archive with the NOP reader.
 
-## Onarım verisi (.nopr v1)
+## Repair data (.nopr v1)
 
-Başlık `4e 4f 50 52 1a 01`, `uint64 N` ve özgün `.nop` dosyasının tamamını kapsayan 32 bayt SHA-256 içerir. `N` sağlam arşivin fiziksel uzunluğudur. Sütun sayısı `C`, parça boyu `K` ve parça sayısı `Q` aşağıdaki gibi türetilir.
+The header contains `4e 4f 50 52 1a 01`, `uint64 N`, and a 32-byte SHA-256 covering the entire original `.nop` file. `N` is the physical length of the intact archive. Column count `C`, piece size `K`, and piece count `Q` are derived as follows.
 
 ```text
 C = max(2, ceil(N / 2097152))
 K = ceil(N / (32 × C))
-N < 65536 ise K = max(K, min(ceil(N / 4), floor(sqrt(16 × N))))
+if N < 65536: K = max(K, min(ceil(N / 4), floor(sqrt(16 × N))))
 Q = ceil(N / K)
 ```
 
-Sıfırdan sayılan `i` parçası `i × K` konumunda başlar ve `i mod C` sütununa girer. Parçalar `K` bayttır, son parça daha kısa olabilir. Sütunlar soldan sağa en çok 128 sütunluk gruplara ayrılır. **Her grup için** önce o gruba düşen parçaların artan `i` sırasıyla 32 baytlık SHA-256 özetleri, ardından sütun sırasıyla `K` baytlık XOR değerleri yazılır. Kısa son parça yalnızca XOR hesabı için sağdan sıfırlarla tamamlanır. Sonda önceki bütün `.nopr` baytlarının 32 baytlık SHA-256 özeti vardır. Dosya uzunluğu tam `78 + 32 × Q + C × K` bayttır.
+Zero-based piece `i` starts at `i × K` and belongs to column `i mod C`. Pieces are `K` bytes long, except that the last may be shorter. Columns are divided from left to right into groups of at most 128 columns. **For each group**, the 32-byte SHA-256 digests of its pieces are written first in increasing `i` order, followed by the `K`-byte XOR values in column order. The short final piece is padded on the right with zeros for the XOR calculation only. A 32-byte SHA-256 digest of all preceding `.nopr` bytes is written at the end. The file length is exactly `78 + 32 × Q + C × K` bytes.
 
-Sağlam bir `.nopr` ile sütun başına bir bozuk veya eksik parça kurtarılabilir. Tek bir kesintisiz bozulmada, konumdan bağımsız kapasite `(C − 1) × K + 1` bayttır. Yalnız sondan kesilmede kapasite `N − (Q − C) × K` bayttır. Aynı sütunda iki bozuk parça, araya bayt eklenmesi veya ötelenmesi bu güvenceye girmez. `repair` çıktı boyutunu, fiziksel özeti ve NOP içeriğini doğruladıktan sonra yeni dosyayı yayımlar.
+An intact `.nopr` can recover one damaged or missing piece per column. For a single contiguous corruption, capacity regardless of position is `(C − 1) × K + 1` bytes. For truncation at the end only, capacity is `N − (Q − C) × K` bytes. Two damaged pieces in the same column, inserted bytes, or shifted bytes are outside this guarantee. `repair` publishes the new file after verifying the output size, physical digest, and NOP contents.
 
-Her iki yardımcı dosya okuyucusu fiziksel arşiv boyunu, açılmış bayt sınırı `B` ve girdi sınırı `E` için `39 … 46 + 270 × E + B + 5 × floor(B / 1048576)` aralığında tutar. Özetler hata tespitine yarar. Kaynağın kimliğini doğrulamak için güvenilir ayrı bir kanaldan alınan NOP içerik özetiyle `--expect-sha256` kullanılabilir.
+Both auxiliary-file readers bound the physical archive size to the range `39 … 46 + 270 × E + B + 5 × floor(B / 1048576)` for decoded-byte limit `B` and entry limit `E`. Digests help detect errors. To verify the source's identity, `--expect-sha256` can be used with a NOP content digest obtained through a separate trusted channel.
 
 <!-- SPDX-License-Identifier: GPL-3.0-only -->
