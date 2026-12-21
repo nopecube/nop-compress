@@ -1,0 +1,29 @@
+{
+  "name": "Brunsli and Brotli JPEG repacking core",
+  "repository": "https://github.com/google/brunsli",
+  "tag": "source snapshot 2026-09-10",
+  "commit": "c18b9625ef045b0b89ebb4439ae2339e2160df71",
+  "brotli_repository": "https://github.com/google/brotli",
+  "brotli_commit": "4508218e7fef90fa4273286f7a415065946f2c43",
+  "license": "MIT",
+  "source_archive": "installer/third_party/brunsli/brunsli-brotli-core.tar.gz",
+  "source_archive_sha256": "b79367f6b1c8546f825b6595de0106bd042cdc5a8e320a1d0053325081e0c603",
+  "source_sha256": {
+    "brunsli/LICENSE": "be859c765a089fc55cc777c0d4c557b928332cdd605039a888fc1e25f21d46ab",
+    "brunsli/c/include/brunsli/brunsli_decode.h": "52c6a9139be0d20b5076c827bb7c2f2aca1d9413edef837fd254848770fba2c3",
+    "brunsli/c/dec/brunsli_decode.cc": "2f1ee52d091d8eed001b7db886f7c2899cf975df2a011c5ca890e035b0c786a2",
+    "brunsli/c/dec/state.h": "263547f8223a69e8fb9dbe77c55a73d8f78184925b65404cda2a6f50b5ab0b74",
+    "brunsli/c/dec/state.cc": "caf42c08a92f936eb259343a13ff3f77906690801b6b384619e61841818b31fd",
+    "brotli/LICENSE": "3d180008e36922a4e8daec11c34c7af264fed5962d07924aea928c38e8663c94"
+  },
+  "source_patch": {
+    "description": "Adds an aggregate max_total_num_blocks option to BrunsliDecodeOptions and rejects it during header processing before coefficient allocation.",
+    "patch_file": "installer/third_party/brunsli/bounded-block-cap.patch",
+    "patch_sha256": "c77c0593c13a1336d4767fba39b367e4bd4c84dde999d3c63aa612f00f7b7235"
+  },
+  "license_files": [
+    "installer/third_party/brunsli/brunsli.LICENSE",
+    "installer/third_party/brunsli/brotli.LICENSE"
+  ],
+  "build": "Cython extension statically links a core-only Brunsli/Brotli source bundle; no CMake, GTest, runtime shared library, or network fetch is used."
+}

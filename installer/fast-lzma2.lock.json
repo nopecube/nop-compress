@@ -1,0 +1,14 @@
+{
+  "name": "Fast-LZMA2",
+  "repository": "https://github.com/conor42/fast-lzma2.git",
+  "tag": "v1.0.1",
+  "commit": "9d13017df02e3a0c6cdd1dfd87e141a6a5e2ba30",
+  "license": "BSD-3-Clause",
+  "license_file": "installer/third_party/fast-lzma2.LICENSE",
+  "source_archive": "installer/third_party/fast-lzma2-v1.0.1.tar.gz",
+  "source_archive_sha256": "d807066496cf8243fd3e0bef8cf03c2104386cdd14ef06197c922d7897195ece",
+  "decoder": "Python standard-library lzma LZMA2 raw decoder",
+  "source_sha256": {
+    "LICENSE": "fa5ac3683c28ec4f8441e8d1530463ce83f1ed457a9831f4e96d236c174221cc"
+  }
+}

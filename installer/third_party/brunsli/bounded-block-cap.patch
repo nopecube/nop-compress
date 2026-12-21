@@ -1,0 +1,76 @@
+diff --git a/c/dec/brunsli_decode.cc b/c/dec/brunsli_decode.cc
+index f67dd4c..e87473d 100644
+--- a/c/dec/brunsli_decode.cc
++++ b/c/dec/brunsli_decode.cc
+@@ -1257,6 +1257,15 @@ Stage DecodeHeader(State* state, JPEGData* jpg) {
+           return Fail(state, BRUNSLI_INVALID_BRN);
+         }
+ 
++        size_t total_num_blocks = 0;
++        for (const JPEGComponent& component : jpg->components) {
++          if (component.num_blocks >
++              state->max_total_num_blocks - total_num_blocks) {
++            return Fail(state, BRUNSLI_INVALID_BRN);
++          }
++          total_num_blocks += component.num_blocks;
++        }
++
+         PrepareMeta(jpg, state);
+ 
+         hs.stage = HeaderState::DONE;
+diff --git a/c/dec/state.cc b/c/dec/state.cc
+index f9ad698..1494522 100644
+--- a/c/dec/state.cc
++++ b/c/dec/state.cc
+@@ -25,6 +25,7 @@ State::~State() {}
+ void State::ApplyOptions(const BrunsliDecodeOptions& options) {
+   internal->metadata.metadata_size_limit =
+       options.max_uncompressed_metadata_size;
++  max_total_num_blocks = options.max_total_num_blocks;
+ }
+ 
+ MetadataState::~MetadataState() {
+diff --git a/c/dec/state.h b/c/dec/state.h
+index 71a07ea..44dabc3 100644
+--- a/c/dec/state.h
++++ b/c/dec/state.h
+@@ -11,6 +11,8 @@
+ #define BRUNSLI_DEC_STATE_H_
+ 
+ #include <array>
++#include <cstddef>
++#include <limits>
+ #include <memory>
+ #include <vector>
+ 
+@@ -71,6 +73,8 @@ class State {
+ 
+   void ApplyOptions(const BrunsliDecodeOptions& options);
+ 
++  size_t max_total_num_blocks = std::numeric_limits<size_t>::max();
++
+   // Public workflow knobs.
+   Stage stage = Stage::SIGNATURE;
+   // NB: this |tags_met| is not updated by decoder.
+diff --git a/c/include/brunsli/brunsli_decode.h b/c/include/brunsli/brunsli_decode.h
+index e100a91..5f86326 100644
+--- a/c/include/brunsli/brunsli_decode.h
++++ b/c/include/brunsli/brunsli_decode.h
+@@ -15,6 +15,7 @@
+ #include <brunsli/types.h>
+ 
+ #include <memory>
++#include <limits>
+ 
+ namespace brunsli {
+ 
+@@ -30,6 +31,9 @@ struct BrunsliDecodeOptions {
+   // Maximum size of the uncompressed metadata section. Legacy behavior is no
+   // limit (`std::numeric_limits<size_t>::max()`).
+   size_t max_uncompressed_metadata_size = 1ULL << 30;
++  // Optional aggregate cap used by archive readers before coefficient arrays
++  // are allocated. The legacy per-component cap still applies as well.
++  size_t max_total_num_blocks = std::numeric_limits<size_t>::max();
+ };
+ 
+ // Parses the brunsli byte stream contained in data[0 ... len) and fills in *jpg

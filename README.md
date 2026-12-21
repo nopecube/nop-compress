@@ -1,10 +1,12 @@
 [![NOP Compress by Nopecube. A 171-file folder used 45.8% less space. Every file was restored byte for byte.](nop-cover.png)](https://nopecube.com/projects/nop-compress/)
 
-<p align="center"><a href="#downloads"><b>Downloads</b></a> &nbsp; · &nbsp; <a href="#first-archive">Quick start</a> &nbsp; · &nbsp; <a href="BENCHMARKS.md">Benchmark tables</a> &nbsp; · &nbsp; <a href="https://nopecube.com/projects/nop-compress/">Interactive charts</a></p>
+<p align="center"><a href="#downloads"><b>Downloads</b></a> &nbsp; · &nbsp; <a href="#source-code">Source code</a> &nbsp; · &nbsp; <a href="#first-archive">Quick start</a> &nbsp; · &nbsp; <a href="BENCHMARKS.md">Benchmark tables</a> &nbsp; · &nbsp; <a href="https://nopecube.com/projects/nop-compress/">Interactive charts</a></p>
 
 **NOP Compress for Windows is now free on [Microsoft Store](https://apps.microsoft.com/detail/9N37T48KN454)**, published by NOPECUBE LLC. GitHub beta packages remain available below.
 
 **NOP Compress** packs files locally into a lossless `.nop` archive. Test it before sharing, then extract to a fresh folder. Use **Balanced** for daily work or **Maximum** when a smaller transfer matters more than time.
+
+**Open source** · [Core and CLI](#source-code) · [Archive format](FORMAT.md) · [Build and test](BUILD.md) · [GPL-3.0-only](LICENSE)
 
 ## Downloads
 
@@ -29,7 +31,32 @@
 > [!IMPORTANT]
 > The GitHub Windows Setup and portable launchers use our self-signed beta certificate. Windows can show an unknown publisher warning. Check the download’s [SHA-256][win-sha] before opening it. The certificate does not establish a publicly trusted publisher identity.
 
-GitHub’s automatic source archives contain documentation and graphics. NOP Compress is proprietary.
+The **1.8.7 Beta 1** tag predates the source release. For the open-source edition, [download the main branch](https://github.com/nopecube/nop-compress/archive/refs/heads/main.zip) or clone this repository.
+
+## Source code
+
+The NOP core, command-line interface, archive format specification, build helpers and tests are available under the [GNU General Public License, version 3 only](LICENSE) (`GPL-3.0-only`). You can inspect how NOP chooses a codec, build the CLI and check your own round trip.
+
+| Start here | What you can explore |
+| --- | --- |
+| [CLI](nop.py) · [Archive engine](nop_archive.py) · [Codecs](nop_codec.py) | Pack, verify and restore files |
+| [Format specification](FORMAT.md) (Türkçe) | Record layouts, version requirements and integrity checks |
+| [Build instructions](BUILD.md) · [Archive tests](test_nop_archive.py) | Optional acceleration, encryption and the test suite |
+| [Third-party notices](THIRD_PARTY.md) | Upstream code, licenses and local changes |
+
+Run this example with CPython 3.12 in a fresh directory.
+
+```sh
+git clone https://github.com/nopecube/nop-compress.git
+cd nop-compress
+python3 nop.py compress FORMAT.md -o sample.nop --verify
+python3 nop.py test sample.nop
+python3 nop.py extract sample.nop -o restored.md
+```
+
+Compare `restored.md` with `FORMAT.md`. See [BUILD.md](BUILD.md) for the full test command and optional dependencies.
+
+Copyright © NOPECUBE LLC. The GPL-covered materials come without any warranty, to the extent permitted by law. Third-party code retains its own licenses. The desktop interface, brand artwork, existing binary downloads and Microsoft Store package are outside this source release.
 
 ## One folder, six archivers
 

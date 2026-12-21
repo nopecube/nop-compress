@@ -1,0 +1,320 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// Parallel byte planes for large little-endian ICU resource packages.
+// The wire permutation carries original byte offsets, so aliases, gaps,
+// unknown resource headers and noncanonical physical order are lossless.
+#include "nop_icu_planes.h"
+#include <brotli/decode.h>
+#include <brotli/encode.h>
+#include <algorithm>
+#include <array>
+#include <atomic>
+#include <cstring>
+#include <memory>
+#include <string_view>
+#include <thread>
+#include <utility>
+#include <vector>
+
+namespace {
+constexpr size_t kMin = 16u << 20, kMax = 64u << 20, kChunk = 3u << 20;
+constexpr size_t kClasses = 4, kHeader = 4 + 2 * kClasses, kRecords = 25001;
+using Counts = std::array<size_t, kClasses>;
+
+size_t u16(const uint8_t *p) { return p[0] | (size_t(p[1]) << 8); }
+size_t u32(const uint8_t *p) { return u16(p) | (u16(p + 2) << 16); }
+void put16(uint8_t *p, size_t v) { p[0] = uint8_t(v); p[1] = uint8_t(v >> 8); }
+void put32(uint8_t *p, size_t v) { put16(p, v); put16(p + 2, v >> 16); }
+
+struct Region {
+    size_t start, length = 0, group = 0;
+    std::string_view name, directory;
+    uint32_t type = 0, section = 1;
+};
+
+// ResB packs keys, 16-bit strings and 32-bit tables into a single item.
+// Give similar sections contiguous runs in the existing NSI2 permutation.
+// Boundaries are hints only. Moving them down to 16-byte alignment preserves
+// every padding byte and requires no resource parser on the decoding side.
+void group_sections(const uint8_t *src, std::vector<Region> &rows, Counts &counts) {
+    const size_t original = rows.size();
+    constexpr size_t minimum = 128;
+    for (size_t i = 1; i < original && rows.size() + 2 <= kRecords; ++i) {
+        Region row = rows[i];  // push_back may invalidate references
+        if (row.group != 1 || row.length < 2 * minimum) continue;
+        const uint8_t *p = src + row.start;
+        size_t header = u16(p);
+        if (p[8] || header < 16 || header > row.length - 32 || p[header + 4] < 7) continue;
+        size_t keys = u32(p + header + 8), units = u32(p + header + 28);
+        if (keys < 8 || keys > units || units > (row.length - header) / 4) continue;
+        size_t body = (header + keys * 4) & ~size_t(15);
+        size_t tables = (header + units * 4) & ~size_t(15);
+        if (tables < minimum || row.length - tables < minimum) tables = row.length;
+        if (tables - body < minimum) body = 0;
+        rows[i].length = body ? body : tables;
+        if (body) {
+            rows[i].section = 0;
+            Region part = row;
+            part.start += body;
+            part.length = tables - body;
+            rows.push_back(part);
+            ++counts[1];
+        }
+        if (tables < row.length) {
+            row.start += tables;
+            row.length -= tables;
+            row.section = 2;
+            rows.push_back(row);
+            ++counts[1];
+        }
+    }
+}
+
+bool classify(const uint8_t *src, size_t size, std::vector<Region> &rows, Counts &counts) {
+    if (src[2] != 0xda || src[3] != 0x27 || src[8] || memcmp(src + 12, "CmnD", 4)) return false;
+    size_t base = u16(src);
+    if (base < 16 || base > size - 4) return false;
+    size_t count = u32(src + base);
+    if (!count || count >= kRecords || count > (size - base - 4) / 8) return false;
+    const size_t toc_end = base + 4 + count * 8;
+    size_t names_end = toc_end, names_size = 0;
+    rows.reserve(count + 1);
+    rows.push_back(Region{});
+    for (size_t i = 0; i < count; ++i) {
+        const uint8_t *entry = src + base + 4 + 8 * i;
+        size_t key = base + u32(entry), pos = base + u32(entry + 4);
+        if (key < toc_end || key >= size || pos < toc_end || pos >= size || (pos & 15)) return false;
+        const void *nul = memchr(src + key, 0, std::min<size_t>(1025, size - key));
+        if (!nul || nul == src + key) return false;
+        size_t end = static_cast<const uint8_t *>(nul) - src;
+        names_size += end - key;
+        if (names_size > (4u << 20)) return false;
+        names_end = std::max(names_end, end + 1);
+        Region row{};
+        row.start = pos;
+        row.name = std::string_view(reinterpret_cast<const char *>(src + key), end - key);
+        auto slash = row.name.rfind('/');
+        if (slash != std::string_view::npos) row.directory = row.name.substr(0, slash);
+        rows.push_back(row);
+    }
+    std::sort(rows.begin() + 1, rows.end(), [](const Region &a, const Region &b) {
+        return a.start == b.start ? a.name < b.name : a.start < b.start;
+    });
+    rows.erase(std::unique(rows.begin(), rows.end(), [](const Region &a, const Region &b) {
+        return a.start == b.start;
+    }), rows.end());
+    if (rows[1].start < names_end) return false;
+    for (size_t i = 0; i < rows.size(); ++i) {
+        Region &row = rows[i];
+        row.length = (i + 1 < rows.size() ? rows[i + 1].start : size) - row.start;
+        const uint8_t *data = src + row.start;
+        if (i && row.length >= 16 && data[2] == 0xda && data[3] == 0x27) {
+            const uint8_t *key = data + 12;
+            row.type = uint32_t(key[0]) << 24 | uint32_t(key[1]) << 16 | key[2] << 8 | key[3];
+            if (!memcmp(key, "ResB", 4)) row.group = 1;
+            else if (!memcmp(key, "Dict", 4)) row.group = 2;
+            else if (!memcmp(key, "cnvt", 4)) row.group = 3;
+        }
+        counts[row.group]++;
+    }
+    // Require actual resource data, not just a CmnD signature.
+    if (counts[0] == rows.size()) return false;
+    group_sections(src, rows, counts);
+    std::stable_sort(rows.begin() + 1, rows.end(), [](const Region &a, const Region &b) {
+        if (a.group != b.group) return a.group < b.group;
+        if (a.section != b.section) return a.section < b.section;
+        if (a.type != b.type) return a.type < b.type;
+        if (a.directory != b.directory) return a.directory < b.directory;
+        if (a.length / 4096 != b.length / 4096) return a.length < b.length;
+        return a.name < b.name;
+    });
+    return true;
+}
+
+struct Chunk {
+    size_t offset, length;
+    const uint8_t *bytes = nullptr;
+    size_t stored = 0;
+    int quality = 6;
+    std::unique_ptr<uint8_t[]> encoded;
+};
+
+// The first half of each group holds even bytes, the second half odd
+// bytes. Every region is even in length. No implicit alignment or padding.
+template<bool Encode>
+void arrange(const std::vector<Region> &rows, const Counts &counts,
+             const uint8_t *input, uint8_t *output, std::vector<Chunk> *chunks) {
+    size_t begin = 0, offset = 0;
+    for (size_t n : counts) {
+        if (!n) continue;
+        size_t length = 0;
+        for (size_t i = begin; i < begin + n; ++i) length += rows[i].length;
+        size_t half = length / 2, pos = offset;
+        if (chunks) {
+            size_t parts = (half + kChunk - 1) / kChunk;
+            for (size_t plane = 0; plane < 2; ++plane) {
+                for (size_t i = 0; i < parts; ++i) {
+                    size_t start = half * i / parts, end = half * (i + 1) / parts;
+                    Chunk c{};
+                    c.offset = offset + plane * half + start;
+                    c.length = end - start;
+                    // Splitting related resource sections reduces match search
+                    // cost. Leave unsplit groups at the original quality.
+                    if constexpr (Encode) {
+                        if (rows[begin].section != 1 || rows[begin+n-1].section != 1) c.quality = 5;
+                    }
+                    chunks->push_back(std::move(c));
+                }
+            }
+        }
+        if (input) {
+            for (size_t i = begin; i < begin + n; ++i) {
+                const Region &row = rows[i];
+                for (size_t j = 0; j < row.length / 2; ++j) {
+                    if constexpr (Encode) {
+                        output[pos + j] = input[row.start + 2 * j];
+                        output[pos + half + j] = input[row.start + 2 * j + 1];
+                    } else {
+                        output[row.start + 2 * j] = input[pos + j];
+                        output[row.start + 2 * j + 1] = input[pos + half + j];
+                    }
+                }
+                pos += row.length / 2;
+            }
+        }
+        offset += length;
+        begin += n;
+    }
+}
+
+template<class Fn>
+bool parallel(std::vector<Chunk> &chunks, unsigned workers, Fn run) {
+    std::atomic<size_t> next{0};
+    std::atomic<bool> ok{true};
+    // Schedule large chunks first. On decode, include the compressed length
+    // so the harder plane of an equal-sized pair does not start last.
+    std::vector<Chunk *> order;
+    for (Chunk &c : chunks) order.push_back(&c);
+    std::stable_sort(order.begin(), order.end(), [](const Chunk *a, const Chunk *b) {
+        return a->length + a->stored > b->length + b->stored;
+    });
+    auto work = [&]() {
+        try {
+            while (ok.load()) {
+                size_t i = next.fetch_add(1);
+                if (i >= order.size()) break;
+                if (!run(*order[i])) ok.store(false);
+            }
+        } catch (...) { ok.store(false); }
+    };
+    size_t limit = std::min<size_t>({workers, 8, chunks.size()});
+    std::vector<std::thread> threads;
+    threads.reserve(limit);
+    try {
+        for (size_t i = 1; i < limit; ++i) threads.emplace_back(work);
+    } catch (...) { /* The caller and any available threads finish the queue. */ }
+    work();
+    for (auto &thread : threads) thread.join();
+    return ok.load();
+}
+
+bool expand(const Chunk &c, uint8_t *dst) {
+    if (!c.stored) {
+        memcpy(dst + c.offset, c.bytes, c.length);
+        return true;
+    }
+    // Limit standard Brotli windows to the encoder's 22 bits (4 MiB).
+    // Reject nonstandard large-window extensions through the normal decoder.
+    if ((c.bytes[0] & 1) && ((c.bytes[0] >> 1) & 7) > 5) return false;
+    BrotliDecoderState *s = BrotliDecoderCreateInstance(nullptr, nullptr, nullptr);
+    if (!s) return false;
+    const uint8_t *input = c.bytes;
+    uint8_t *output = dst + c.offset;
+    size_t in = c.stored, out = c.length;
+    auto status = BrotliDecoderDecompressStream(s, &in, &input, &out, &output, nullptr);
+    BrotliDecoderDestroyInstance(s);
+    return status == BROTLI_DECODER_RESULT_SUCCESS && !in && !out;
+}
+}  // namespace
+
+extern "C" size_t nop_planes_encode(const uint8_t *src, size_t size, uint8_t *dst, unsigned workers) {
+    if (!src || !dst || size < kMin || size > kMax || size % 16 || !workers) return 0;
+    try {
+        Counts counts{};
+        std::vector<Region> rows;
+        if (!classify(src, size, rows, counts)) return 0;
+        std::vector<Chunk> chunks;
+        std::unique_ptr<uint8_t[]> planes(new uint8_t[size]);
+        arrange<true>(rows, counts, src, planes.get(), &chunks);
+        if (!parallel(chunks, workers, [&](Chunk &c) {
+            c.encoded.reset(new uint8_t[c.length]);
+            size_t stored = c.length;
+            c.bytes = planes.get() + c.offset;
+            if (BrotliEncoderCompress(c.quality, 22, BROTLI_MODE_GENERIC, c.length,
+                                      c.bytes, &stored, c.encoded.get()) && stored < c.length) {
+                c.stored = stored;
+                c.bytes = c.encoded.get();
+            }
+            return true;
+        })) return 0;
+        memcpy(dst, "NSI2", 4);
+        for (size_t i = 0; i < kClasses; ++i) put16(dst + 4 + i * 2, counts[i]);
+        size_t pos = kHeader;
+        for (const auto &row : rows) { put32(dst + pos, row.start); pos += 4; }
+        for (const auto &c : chunks) {
+            size_t n = c.stored ? c.stored : c.length;
+            if (size - pos <= n + 4) return 0;
+            put32(dst + pos, c.stored);
+            memcpy(dst + pos + 4, c.bytes, n);
+            pos += n + 4;
+        }
+        return pos;
+    } catch (...) { return 0; }
+}
+
+extern "C" int nop_planes_decode(const uint8_t *src, size_t stored, uint8_t *dst, size_t size) {
+    if (!src || !dst || stored < kHeader || stored >= size ||
+        size < kMin || size > kMax || size % 16 || memcmp(src, "NSI2", 4)) return 0;
+    try {
+        Counts counts{};
+        size_t n = 0;
+        for (size_t i = 0; i < kClasses; ++i) {
+            counts[i] = u16(src + 4 + 2 * i);
+            n += counts[i];
+        }
+        if (!counts[0] || n <= counts[0] || n > kRecords || n > (stored - kHeader) / 4) return 0;
+        std::vector<Region> rows(n);
+        std::vector<Region *> order;
+        size_t pos = kHeader;
+        for (auto &row : rows) {
+            row.start = u32(src + pos);
+            pos += 4;
+            if (row.start >= size || row.start % 16) return 0;
+            order.push_back(&row);
+        }
+        if (rows[0].start != 0) return 0;
+        std::sort(order.begin(), order.end(), [](const Region *a, const Region *b) {
+            return a->start < b->start;
+        });
+        for (size_t i = 0; i < n; ++i) {
+            size_t end = i + 1 < n ? order[i+1]->start : size;
+            if (order[i]->start >= end) return 0;
+            order[i]->length = end - order[i]->start;
+        }
+        std::vector<Chunk> chunks;
+        arrange<false>(rows, counts, nullptr, nullptr, &chunks);
+        for (auto &c : chunks) {
+            if (stored - pos < 4) return 0;
+            c.stored = u32(src + pos);
+            pos += 4;
+            size_t length = c.stored ? c.stored : c.length;
+            if (c.stored >= c.length || length > stored - pos) return 0;
+            c.bytes = src + pos;
+            pos += length;
+        }
+        if (pos != stored) return 0;
+        std::unique_ptr<uint8_t[]> planes(new uint8_t[size]);
+        if (!parallel(chunks, 8, [&](const Chunk &c) { return expand(c, planes.get()); })) return 0;
+        arrange<false>(rows, counts, planes.get(), dst, nullptr);
+        return 1;
+    } catch (...) { return 0; }
+}

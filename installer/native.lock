@@ -1,0 +1,3 @@
+# Build tool only. CPython 3.12, Windows x64.
+Cython==3.3.2 --hash=sha256:1fdb32187141db8bdbe172636d4892187b9115ccba425a39cf1fa5d9575ac86e
+-r crypto.lock
