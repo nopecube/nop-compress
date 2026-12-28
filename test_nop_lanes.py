@@ -48,6 +48,23 @@ class NativeLanes(unittest.TestCase):
             with self.assertRaises(ValueError):
                 codec.decode(b"NSB1\x80" + struct.pack("<I", len(bad)) + payload, len(raw))
 
+    def test_maximum_compares_prefix_coding_with_the_plain_stream(self):
+        raw = b"".join(b"index/name/%06d\r\n" % n for n in range(42000))
+        prefix = nop_repack._native.encode_stream(raw)
+        self.assertEqual(prefix[:5], b"NSB1\x80")
+        plain = codec._encode_fast(raw, "max", 1)
+        best = codec.encode(raw, "max", 1)
+        self.assertEqual(best, min((prefix, plain), key=len) if plain else prefix)
+        self.assertEqual(codec.decode(best, len(raw)), raw)
+        with patch.object(codec, "_get_library", return_value=None):
+            self.assertEqual(codec.encode(raw, "max", 1), prefix)
+        with patch.object(nop_repack, "_native", None):
+            self.assertEqual(codec.encode(raw, "max", 1), plain)
+        # A larger optional representation must never displace the plain one.
+        if plain:
+            with patch.object(nop_repack._native, "encode_stream", return_value=prefix + raw):
+                self.assertEqual(codec.encode(raw, "max", 1), plain)
+
     def test_universal_subtypes_keep_header_padding_and_end_bytes(self):
         rng = random.Random(223)
         table = bytearray(struct.pack(">II", 0xcafebabe, 4))

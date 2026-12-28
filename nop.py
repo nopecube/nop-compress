@@ -340,7 +340,7 @@ def main(argv=None):
 def _main(argv):
     if not argv:
         argv = ["--help"]
-    parser = _Parser(description="NOP — " + text("intro"))
+    parser = _Parser(description="NOP Compress (NOPECUBE LLC) — " + text("intro"))
     parser.add_argument("--version", action="version", version=f"NOP {VERSION}", help=text("version"))
     commands = parser.add_subparsers(dest="command", required=True)
     create = commands.add_parser("compress", aliases=["c"], help=text("compress"))

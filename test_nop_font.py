@@ -63,6 +63,21 @@ class HintedFonts(unittest.TestCase):
                 nop_font.decode(damaged, size)
         self.assertIsNone(nop_font.encode(self.font[:128] + bytes(len(self.font)-128), "balanced", 1))
 
+    def test_maximum_lanes_keep_the_existing_dictionary_and_portable_decoder(self):
+        import nop_streamcodec
+        lane = bytes(range(251)) * 18000  # Cross the 4 MiB dictionary boundary.
+        with patch.object(nop_streamcodec, "_fl2", wraps=nop_streamcodec._fl2) as encode:
+            method, payload = nop_font._dense_lane(lane)
+            encode.assert_called_once_with(lane, 1, 6, 4 << 20)
+        self.assertEqual(method, 0)
+        self.assertEqual(nop_font._decode_lane((len(lane), method, payload)), lane)
+        with patch.object(nop_streamcodec, "_get_library", return_value=None):
+            frame = nop_font.encode(self.font, "max", 1)
+            self.assertEqual(nop_font.decode(frame, len(self.font)), self.font)
+        frame = nop_font.encode(self.font, "max", 1)
+        self.assertEqual(nop_font.encode(self.font, "max", 4), frame)
+        self.assertEqual(nop_font.decode(frame, len(self.font)), self.font)
+
     def test_native_glyph_split_matches_python_fallback(self):
         if nop_font._split_glyphs is None:
             self.skipTest("optional native numeric module is not built")

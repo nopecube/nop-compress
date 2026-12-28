@@ -6,6 +6,7 @@ No hint code is executed. Each lane is decoded to its declared byte count.
 """
 
 from concurrent.futures import ThreadPoolExecutor
+from threading import BoundedSemaphore
 import lzma
 import struct
 import sys
@@ -24,7 +25,9 @@ _BROTLI_XOR = 3 << 30
 _SIZE_MASK = _BROTLI - 1
 _FAST_LANE = 1 << 20
 _HINT_VALUES_LANE = 11
-_OUTLINE_LANES = (5, 6, 7)  # Flag runs, X coordinates, Y coordinates
+_LONG_MATCH_LANES = (5, 6, 7, 9, 12, 13)  # Flags, coordinates, hint opcodes and words
+# File prefetch can run several fonts at once. Share the workspace limit.
+_DENSE_SLOTS = BoundedSemaphore(6)
 
 
 def candidate(first, size):
@@ -222,19 +225,22 @@ def _split(data):
                    flags, xs, ys, pad, *_split_hints(hints)]
 
 
-def _compress(lane, balanced, coordinates=False):
-    if balanced and len(lane) >= _FAST_LANE:
+def _brotli(native, data, long_matches):
+    # Older optional modules have a one-argument encoder.
+    if long_matches and hasattr(native, "decode_font"):
+        return native.encode_lane(data, True)
+    return native.encode_lane(data)
+
+
+def _compress(lane, balanced, long_matches=False):
+    if balanced and len(lane) >= (_FAST_LANE // 2 if long_matches else _FAST_LANE):
         from nop_repack import _native
         if _native is not None:
-            # The additional window is most useful for matching distant
-            # outlines. Older optional modules have a one-argument encoder.
-            if coordinates and hasattr(_native, "decode_font"):
-                encoded = _native.encode_lane(bytes(lane), True)
-            else:
-                encoded = _native.encode_lane(bytes(lane))
+            encoded = _brotli(_native, bytes(lane), long_matches)
             if encoded is not None:
                 return _BROTLI, encoded
-        return _DEFLATE, zlib.compress(lane, 3)
+        if len(lane) >= _FAST_LANE:
+            return _DEFLATE, zlib.compress(lane, 3)
     if lane:
         return 0, lzma.compress(lane, format=lzma.FORMAT_RAW, filters=_FILTERS)
     return 0, b""
@@ -245,10 +251,23 @@ def _compress_hint_values(lane):
     from nop_repack import _native
     original = bytes(lane)
     if _font_xor_delta_is_beneficial(original):
-        transformed_wire = _native.encode_lane(_font_xor_delta(original))
+        transformed_wire = _brotli(_native, _font_xor_delta(original), True)
         if transformed_wire is not None:
             return _BROTLI_XOR, transformed_wire
     return _compress(lane, True)
+
+
+def _dense_lane(lane):
+    """Search a full lane using the existing 4 MiB raw LZMA2 representation."""
+    if len(lane) >= 64 << 10:
+        from nop_streamcodec import _fl2
+        # Lanes are already scheduled in parallel. Use one encoder per job.
+        # Only the frame's implicit dictionary is available to old readers.
+        with _DENSE_SLOTS:
+            encoded = _fl2(bytes(lane), 1, 6, _FILTERS[0]["dict_size"])
+        if encoded is not None and len(encoded) - 1 < len(lane):
+            return 0, encoded[1:]
+    return _compress(lane, False)
 
 
 def encode(data, mode, workers):
@@ -262,13 +281,15 @@ def encode(data, mode, workers):
         return None
     g, gs, lanes = parts
     def compress(index, lane):
+        if mode == "max":
+            return _dense_lane(lane)
         if (mode == "balanced" and index == _HINT_VALUES_LANE and
                 len(lane) >= _FAST_LANE and _font_xor_delta is not None and
                 _font_xor_delta_is_beneficial is not None):
             from nop_repack import _native
             if _native is not None:
                 return _compress_hint_values(lane)
-        return _compress(lane, mode == "balanced", index in _OUTLINE_LANES)
+        return _compress(lane, mode == "balanced", index in _LONG_MATCH_LANES)
     if workers > 1:
         # Start the longest lanes first. The wire order is independent
         # of completion order and stays identical with one or many workers.

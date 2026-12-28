@@ -139,29 +139,16 @@ def candidate(first: bytes, size: int) -> bool:
     return SAMPLE_MAX_RATIO <= ratio <= SAMPLE_MIN_RATIO
 
 
-def _encode_fast(data: bytes, mode: str, workers: int) -> bytes | None:
-    """Encode one bounded large-file frame without a preconditioner.
-
-    ``workers`` is capped to 32 threads. Frames use up to a 16 MiB dictionary and a
-    reset interval of one dictionary, enabling parallel LZMA2 decoding while
-    preserving cross-block dictionary history. Output includes the LZMA2
-    property byte; the rest is a standard raw LZMA2 stream.
-    """
-    if not isinstance(data, (bytes, bytearray, memoryview)):
-        raise TypeError("data must be bytes-like")
-    if mode not in _MODE_LEVELS:
-        raise ValueError("unsupported compression mode")
-    if type(workers) is not int or not 1 <= workers <= 32:
-        raise ValueError("workers must be an integer between 1 and 32")
-    if not MIN_INPUT <= len(data) <= MAX_INPUT:
-        return None
-    if not candidate(memoryview(data)[:SAMPLE_SIZE], len(data)):
+def _fl2(raw: bytes, workers: int, level: int, dictionary: int, tuning=(), *,
+         reset_interval=1) -> bytes | None:
+    """Return a dictionary property byte followed by a standard raw LZMA2 stream."""
+    if not (0 < len(raw) <= MAX_INPUT and 1 <= workers <= 32 and
+            0 < dictionary <= MAX_DICT_SIZE):
         return None
     lib = _get_library()
     if lib is None:
         return None
 
-    raw = bytes(data)
     # c_char_p pins the immutable bytes object for this call and avoids
     # another raw-sized ctypes buffer; `raw` remains live through compression.
     source = ctypes.c_char_p(raw)
@@ -176,51 +163,60 @@ def _encode_fast(data: bytes, mode: str, workers: int) -> bytes | None:
         # Fast-LZMA2 parameters: level, dictionary size, reset interval,
         # include the LZMA2 property byte, and disable the optional FL2 xxHash
         # trailer so the stream remains standard liblzma LZMA2.
-        # Above one dictionary window, use the faster match search in
-        # Balanced. The dictionary and the independent decoder stay the same.
-        level = 1 if mode == "balanced" and len(raw) > DICT_SIZE else _MODE_LEVELS[mode]
-        # More independent dictionaries on large Balanced inputs reduce the
-        # longest serial match search and permit concurrent LZMA2 restore.
-        dictionary = 2 << 20 if mode == "balanced" and len(raw) >= 32 << 20 else DICT_SIZE
-        # CmnD includes UTF-16 code units and aligned tables. Model the
-        # two byte positions separately and keep more related resources
-        # together between full dictionary resets.
-        aligned = (mode == "balanced" and len(raw) >= 16 << 20 and
-                   raw[2:4] == b"\xda\x27" and raw[12:16] == b"CmnD")
-        if aligned:
-            dictionary = 6 << 20
         parameters = (
             (0, level),
             (3, dictionary),
-            (5, 1),
+            (5, reset_interval),
             (16, 0),
             (17, 0),
         )
-        if aligned:
-            parameters += ((9, 8), (13, 2), (14, 1), (15, 1))
-        for parameter, value in parameters:
+        for parameter, value in parameters + tuning:
             result = lib.FL2_CCtx_setParameter(context, parameter, value)
             if lib.FL2_isError(result):
                 return None
         encoded_size = lib.FL2_compressCCtx(
             context, destination, capacity, source, len(raw), 0)
-        if lib.FL2_isError(encoded_size) or encoded_size < 2:
+        if lib.FL2_isError(encoded_size) or not 2 <= encoded_size <= capacity:
             return None
         encoded = ctypes.string_at(destination, encoded_size)
-        property_byte = encoded[0]
-        if property_byte > 40 or _dictionary_size(property_byte) > MAX_DICT_SIZE:
+        if encoded[0] > 40 or _dictionary_size(encoded[0]) > dictionary:
             return None
+        return encoded
     finally:
         lib.FL2_freeCCtx(context)
 
-    frame = MAGIC + bytes((property_byte,)) + encoded[1:]
-    if len(frame) >= len(raw):
+
+def _encode_fast(data: bytes, mode: str, workers: int, *, grouped=False) -> bytes | None:
+    """Compress one frame. Grouped ICU records use alternating byte contexts."""
+    if not candidate(data, len(data)):
         return None
-    return frame
+    level = 1 if mode == "balanced" and len(data) > DICT_SIZE else _MODE_LEVELS[mode]
+    dictionary = 2 << 20 if mode == "balanced" and len(data) >= 32 << 20 else DICT_SIZE
+    reset_interval = 1
+    tuning = ()
+    if len(data) >= 16 << 20 and (grouped or (
+            mode == "balanced" and data[2:4] == b"\xda\x27" and data[12:16] == b"CmnD")):
+        # UTF-16 and aligned indexes have different low and high byte statistics.
+        # Keep the full match window for Maximum, and shorter resets in Balanced.
+        tuning = ((13, 2), (14, 1), (15, 1))
+        if mode == "balanced":
+            dictionary = 6 << 20
+            tuning = ((9, 8),) + tuning
+        elif len(data) > dictionary:
+            # Keep related resources across block boundaries. A half-window
+            # overlap and deeper search trade parallel restore for density
+            # without increasing the decoder's 16 MiB dictionary.
+            reset_interval = 0
+            tuning += ((4, 8), (9, 96))
+    encoded = _fl2(bytes(data), workers, level, dictionary, tuning,
+                   reset_interval=reset_interval)
+    if encoded is None or len(MAGIC) + len(encoded) >= len(data):
+        return None
+    return (ICU_MAGIC if grouped else MAGIC) + encoded
 
 
 def encode(data: bytes, mode: str, workers: int) -> bytes | None:
-    """Encode a large-file frame; use the CmnD layout only in Balanced mode."""
+    """Select a bounded whole-file representation without changing the decoder."""
     if not isinstance(data, (bytes, bytearray, memoryview)):
         raise TypeError("data must be bytes-like")
     if mode not in _MODE_LEVELS:
@@ -228,19 +224,15 @@ def encode(data: bytes, mode: str, workers: int) -> bytes | None:
     if type(workers) is not int or not 1 <= workers <= 32:
         raise ValueError("workers must be an integer between 1 and 32")
 
+    if not MIN_INPUT <= len(data) <= MAX_INPUT:
+        return None
     raw = bytes(data)
-    if (mode == "balanced" and MIN_INPUT <= len(raw) <= 8 << 20 and
-            candidate(raw, len(raw)) and not (raw[2:4] == b"\xda\x27" and raw[12:16] == b"CmnD")):
-        from nop_repack import _native
-        if _native is not None:
-            lanes = _native.encode_stream(raw)
-            if lanes is not None:
-                return lanes
-    if (mode == "balanced" and MIN_INPUT <= len(raw) <= MAX_INPUT and
-            len(raw) >= 16 and raw[2:4] == b"\xda\x27" and raw[12:16] == b"CmnD"):
+    if mode not in ("balanced", "max"):
+        return _encode_fast(raw, mode, workers)
+    if raw[2:4] == b"\xda\x27" and raw[12:16] == b"CmnD":
         # The quick signature check avoids any ICU parsing for ordinary files.
         # The transform itself validates the complete bounded TOC before use.
-        if len(raw) >= 16 << 20:
+        if mode == "balanced" and len(raw) >= 16 << 20:
             from nop_repack import _native
             if hasattr(_native, "encode_planes"):
                 packed = _native.encode_planes(raw, workers)
@@ -249,9 +241,23 @@ def encode(data: bytes, mode: str, workers: int) -> bytes | None:
         import nop_icu
         grouped = nop_icu.transform(raw)
         if grouped is not None:
-            encoded = _encode_fast(grouped, mode, workers)
+            encoded = _encode_fast(grouped, mode, workers, grouped=True)
             if encoded is not None:
-                return ICU_MAGIC + encoded[len(MAGIC):]
+                return encoded
+    elif len(raw) <= 8 << 20:
+        # Front coding can beat a full LZMA2 dictionary on sorted strings.
+        # Only LF-terminated, NUL-free ASCII prefixes need this trial in Max.
+        try_lanes = mode == "balanced" or (
+            raw.endswith(b"\n") and raw[:4096].isascii() and b"\0" not in raw[:4096])
+        if try_lanes and candidate(raw, len(raw)):
+            from nop_repack import _native
+            if _native is not None:
+                lanes = _native.encode_stream(raw)
+                if lanes is not None:
+                    if mode == "balanced":
+                        return lanes
+                    plain = _encode_fast(raw, mode, workers)
+                    return plain if plain is not None and len(plain) <= len(lanes) else lanes
     return _encode_fast(raw, mode, workers)
 
 

@@ -117,20 +117,22 @@ class ICUTransform(unittest.TestCase):
         struct.pack_into("<I", bad_order, toc_start + 12, left)
         self.assertIsNone(nop_icu.transform(bad_order))
 
-    def test_balanced_stream_uses_nsi1_and_restores_exactly(self):
+    def test_grouped_stream_uses_nsi1_and_restores_exactly(self):
         if len(self.raw) < nop_streamcodec.MIN_INPUT:
             self.skipTest("synthetic package is below the stream minimum")
         if not nop_streamcodec.available():
             self.skipTest("optional Fast-LZMA2 library is not installed")
-        candidate = nop_whole.encoder(self.raw[:nop_streamcodec.SAMPLE_SIZE],
-                                      len(self.raw), "balanced")
-        self.assertEqual(candidate, (nop_whole.STREAM, nop_streamcodec.encode))
-        frame = nop_streamcodec.encode(self.raw, "balanced", 4)
-        self.assertIsNotNone(frame)
-        self.assertTrue(frame.startswith(nop_streamcodec.ICU_MAGIC))
-        self.assertEqual(nop_streamcodec.decode(frame, len(self.raw)), self.raw)
+        for mode in ("balanced", "max"):
+            with self.subTest(mode=mode):
+                candidate = nop_whole.encoder(self.raw[:nop_streamcodec.SAMPLE_SIZE],
+                                              len(self.raw), mode)
+                self.assertEqual(candidate, (nop_whole.STREAM, nop_streamcodec.encode))
+                frame = nop_streamcodec.encode(self.raw, mode, 4)
+                self.assertIsNotNone(frame)
+                self.assertTrue(frame.startswith(nop_streamcodec.ICU_MAGIC))
+                self.assertEqual(nop_streamcodec.decode(frame, len(self.raw)), self.raw)
 
-    def test_non_icu_and_non_balanced_frames_keep_nsl2(self):
+    def test_fast_mode_keeps_nsl2(self):
         rng = random.Random(8128)
         noise = rng.randbytes(48 << 10)
         pattern = noise + (b"periodic-material-" * 910)[:16 << 10]
@@ -142,6 +144,18 @@ class ICUTransform(unittest.TestCase):
         self.assertIsNotNone(frame)
         self.assertTrue(frame.startswith(nop_streamcodec.MAGIC))
         self.assertEqual(nop_streamcodec.decode(frame, len(raw)), raw)
+
+    def test_large_maximum_package_preserves_history_with_bounded_dictionary(self):
+        if not nop_streamcodec.available():
+            self.skipTest("optional Fast-LZMA2 library is not installed")
+        # Extend the last resource across the 16 MiB dictionary boundary.
+        raw = self.raw + self.raw[-65536:] * 256
+        frame = nop_streamcodec.encode(raw, "max", 2)
+        self.assertEqual(frame[:4], nop_streamcodec.ICU_MAGIC)
+        self.assertLessEqual(nop_streamcodec._dictionary_size(frame[4]), 16 << 20)
+        self.assertEqual(nop_streamcodec.decode(frame, len(raw)), raw)
+        with self.assertRaises(ValueError):
+            nop_streamcodec.decode(frame[:-1], len(raw))
 
     def test_bad_icu_frame_is_rejected(self):
         with self.assertRaises(ValueError):

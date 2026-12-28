@@ -1,4 +1,4 @@
-[![NOP Compress by Nopecube. A 171-file folder used 45.8% less space. Every file was restored byte for byte.](nop-cover.png)](https://nopecube.com/projects/nop-compress/)
+[![NOP Compress by NOPECUBE LLC. A 171-file folder used 45.8% less space. Every file was restored byte for byte.](nop-cover.png)](https://nopecube.com/projects/nop-compress/)
 
 <p align="center"><a href="#downloads"><b>Downloads</b></a> &nbsp; · &nbsp; <a href="#source-code">Source code</a> &nbsp; · &nbsp; <a href="#first-archive">Quick start</a> &nbsp; · &nbsp; <a href="BENCHMARKS.md">Benchmark tables</a> &nbsp; · &nbsp; <a href="https://nopecube.com/projects/nop-compress/">Interactive charts</a></p>
 
@@ -60,7 +60,17 @@ Compare `restored.md` with `FORMAT.md`. See [BUILD.md](BUILD.md) for the full te
 
 Copyright © NOPECUBE LLC. The GPL-covered materials come without any warranty, to the extent permitted by law. Third-party code retains its own licenses. The desktop interface, brand artwork, existing binary downloads and Microsoft Store package are outside this source release.
 
-## One folder, six archivers
+## Compression in the latest source
+
+On the same 171 files, **Maximum** reduced the folder from 105,234,120 to **53,422,428 bytes**. That saved 1,269,483 bytes over the previous Maximum encoder and 4,071,522 bytes over 7z LZMA2 -5. TAR + Zstandard -3 packed and extracted the folder fastest.
+
+[Compare the source builds and five alternatives](BENCHMARKS.md#source-build-comparison) · [Download the new measurements](docs/source-results.csv)
+
+These changes are available in the source code. The Store app and GitHub packages have their own test results below.
+
+## NOP 1.8.7 downloads and benchmarks
+
+### One folder, six archivers
 
 The same **105,234,120 bytes** went through all six configurations on an Apple M4. NOP Balanced produced the smallest archive. It packed the folder **2.89× as fast as RAR m3** while using **3.99 MB less**. TAR + Zstandard −3 finished first in both directions and used 10.16 MB more than NOP.
 
@@ -68,7 +78,7 @@ The same **105,234,120 bytes** went through all six configurations on an Apple M
 
 In a separate run on the same folder, **Maximum** saved another 2.36 MB. Packing took 3.04 seconds and extraction took 1.02 seconds. For a quick handoff, Balanced kept most of the space savings.
 
-## What changed across 27 inputs?
+### What changed across 27 inputs?
 
 The same files packed separately tell a different story. NOP led on archive size for **10 of 27** inputs and on packing speed for **17 of 27**. Eight archives grew slightly. The JPEGs accounted for the overall size lead.
 
@@ -153,7 +163,7 @@ sha256sum --check --ignore-missing SHA256SUMS.txt
 
 ### Read the guide in your language
 
-[English](https://nopecube.com/projects/nop-compress/) · [Türkçe](https://nopecube.com/tr/projects/nop-compress/) · [العربية](https://nopecube.com/ar/projects/nop-compress/) · [Español](https://nopecube.com/es/projects/nop-compress/) · [Français](https://nopecube.com/fr/projects/nop-compress/) · [Português](https://nopecube.com/pt-br/projects/nop-compress/) · [简体中文](https://nopecube.com/zh-hans/projects/nop-compress/) · [हिन्दी](https://nopecube.com/hi/projects/nop-compress/) · [বাংলা](https://nopecube.com/bn/projects/nop-compress/)
+[English](https://nopecube.com/projects/nop-compress/) · [Turkish](https://nopecube.com/tr/projects/nop-compress/) · [Arabic](https://nopecube.com/ar/projects/nop-compress/) · [Spanish](https://nopecube.com/es/projects/nop-compress/) · [French](https://nopecube.com/fr/projects/nop-compress/) · [Brazilian Portuguese](https://nopecube.com/pt-br/projects/nop-compress/) · [Simplified Chinese](https://nopecube.com/zh-hans/projects/nop-compress/) · [Hindi](https://nopecube.com/hi/projects/nop-compress/) · [Bengali](https://nopecube.com/bn/projects/nop-compress/)
 
 © NOPECUBE LLC. Third-party components retain their respective licenses.
 
