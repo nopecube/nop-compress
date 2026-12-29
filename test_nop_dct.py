@@ -190,6 +190,22 @@ class ParallelDCT(unittest.TestCase):
             with self.assertRaises(ValueError):
                 nop_repack.decode(damaged, len(raw))
 
+    def test_stuffed_output_cannot_overrun_adjacent_packet(self):
+        for raw in (mixed_coefficients_jpeg(), restart_image()):
+            self.assertIn(b"\xff\x00", raw)
+            frame = nop_repack._native.encode_dct(raw, len(raw), 6)
+            # A matching overall output length cannot make either packet
+            # borrow room from its neighbor, even for a final stuffed byte.
+            first, = struct.unpack_from("<I", frame, 16)
+            second, = struct.unpack_from("<I", frame, 28)
+            self.assertGreater(first, 4096)
+            for shift in (-8, -1, 1, 8):
+                bad = bytearray(frame)
+                struct.pack_into("<I", bad, 16, first + shift)
+                struct.pack_into("<I", bad, 28, second - shift)
+                with self.subTest(shift=shift), self.assertRaises(ValueError):
+                    nop_repack.decode(bytes(bad), len(raw))
+
     def test_compensating_counts_must_match_entropy_packet_boundaries(self):
         raw = mixed_coefficients_jpeg()
         frame = bytearray(nop_repack._native.encode_dct(raw, len(raw), 3))

@@ -156,13 +156,30 @@ static size_t encode_segments(const uint8_t *buf, size_t size, uint8_t *dst,
             start = i * (size / count) + (i < remainder ? i : remainder);
             length = size / count + (i < remainder);
         }
+        /* In wide records the full table can find longer matches in
+           low-alphabet columns. Keep smaller match tables for noisy
+           columns, where the larger lookup costs memory without benefit. */
+        unsigned span = hint;
+        if (scratch && quality == 4 && length >= (32u << 10)) {
+            uint8_t seen[256] = {0};
+            unsigned distinct = 0;
+            for (size_t j = 0; j < 512; ++j) {
+                uint8_t value = buf[start + j];
+                distinct += !seen[value];
+                seen[value] = 1;
+            }
+            if (distinct <= 64) span = (unsigned)size;
+        }
         parts[i] = (slice_segment){
             buf, scratch ? scratch + 128*i : dst, start, length,
             scratch ? length + 128 : (last ? cap - start : group), 0,
-            postfix, hint, quality,
+            postfix, span, quality,
             last ? BROTLI_OPERATION_FINISH : BROTLI_OPERATION_FLUSH
         };
     }
+    /* The larger Q4 match table needs 4 MiB per active job. Bound the
+       number in flight without changing the emitted column boundaries. */
+    if (scratch && quality == 4 && workers > 8) workers = 8;
     /* Keep identical segment boundaries even for a single worker. */
     segment_jobs jobs = {parts, count, workers < count ? workers : count};
     if (jobs.workers == 1) segment_worker(&jobs, 0);

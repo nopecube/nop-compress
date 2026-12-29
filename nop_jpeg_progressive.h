@@ -119,6 +119,7 @@ bool expand(const uint8_t *src, size_t n, uint8_t *out, size_t size) {
   Emit sink{out, out + size};
   unsigned prev = 0, amp = 0;
   while (blocks--) {
+    if (!sink.reserve_blocks(1)) return false;
     int count = reader.read<true>(kDc + bucket(prev), amp);
     if (count < 0 || unsigned(count) > last - first + 1) return false;
     unsigned pos = first, width = 0;

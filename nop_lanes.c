@@ -92,8 +92,15 @@ static int restore_lines(const uint8_t *src, size_t n, uint8_t *dst, size_t expe
         size_t suffix = pos-start;
         if (same > length || same >= expected-out || suffix >= expected-out-same) return 0;
         memcpy(dst+out, dst+prev, same);
+#ifdef NOP_WORD_SCAN
+        /* Short suffixes can use a single load. Extra copied bytes are
+           overwritten by the line ending and subsequent output. */
+        if (suffix <= 8 && n - start >= 8 && expected - out - same >= 8)
+            memcpy(dst+out+same, src+start, 8);
+        else
+#endif
+            memcpy(dst+out+same, src+start, suffix);
         prev = out;
-        memcpy(dst+out+same, src+start, suffix);
         length = same+suffix;
         out += length;
         dst[out++] = '\n';

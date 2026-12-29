@@ -259,7 +259,7 @@ struct Chunk {
     int quality = 6, quick = 1;
     bool table_high = false, long_history = false;
     uint8_t converter_window = 0;
-    bool sample_high = false;
+    bool sample_high = false, dictionary_high = false;
     size_t priority = 0;
     std::unique_ptr<uint8_t[]> encoded;
     size_t cost() const { return length + stored + priority; }
@@ -316,45 +316,60 @@ static void by_page(const uint8_t *__restrict input, uint8_t *__restrict output,
     const Span &first = lane.spans.front();
     const size_t offset = first.offset;
     const size_t high = offset + first.half;
-    if constexpr (Encode) {
-        // Count four contiguous quarters independently. Each lane holds
-        // a multiple of eight pairs, so even a short final lane divides
-        // evenly. One temporary byte per pair, at most 512 KiB per worker.
-        if (lane.length >= (32u << 10)) {
-            std::unique_ptr<uint8_t[]> scratch(new (std::nothrow) uint8_t[lane.length]);
-            if (scratch) {
-                constexpr size_t streams = 4;
-                const size_t step = lane.length / streams;
-                uint8_t *const __restrict lows = scratch.get();
-                for (const Span &s : lane.spans) {
+    // Count four contiguous quarters independently. Each lane holds
+    // a multiple of eight pairs, so even a short final lane divides
+    // evenly. One temporary byte per pair, at most 512 KiB per worker.
+    if (lane.length >= (32u << 10)) {
+        std::unique_ptr<uint8_t[]> scratch(new (std::nothrow) uint8_t[lane.length]);
+        if (scratch) {
+            constexpr size_t streams = 4;
+            const size_t step = lane.length / streams;
+            uint8_t *const __restrict lows = scratch.get();
+            if constexpr (Encode) {
+                for (const Span s : lane.spans) {
                     const size_t i = s.offset - offset;
                     for (size_t j = 0; j < s.length; ++j) {
                         lows[i + j] = input[s.start + 2 * j];
                         output[high + i + j] = input[s.start + 2 * j + 1];
                     }
                 }
-                const uint8_t *keys = output + high;
-                uint32_t bins[streams][256]{};
-                for (size_t j = 0; j < step; ++j)
-                    for (size_t i = 0; i < streams; ++i) ++bins[i][keys[step * i + j]];
-                // Prefix in page order, then quarter order. Each cursor
-                // now addresses its disjoint range in the stable bucket.
-                uint32_t pos = static_cast<uint32_t>(offset);
-                for (size_t page = 0; page < 256; ++page)
-                    for (auto &bin : bins) {
-                        uint32_t count = bin[page];
-                        bin[page] = pos;
-                        pos += count;
-                    }
-                for (size_t j = 0; j < step; ++j)
-                    for (size_t i = 0; i < streams; ++i) {
-                        const size_t idx = j + step * i;
-                        output[bins[i][keys[idx]]++] = lows[idx];
-                    }
-                return;
             }
+            const uint8_t *keys = (Encode ? output : input) + high;
+            uint32_t bins[streams][256]{};
+            for (size_t j = 0; j < step; ++j)
+                for (size_t i = 0; i < streams; ++i) ++bins[i][keys[step * i + j]];
+            // Prefix in page order, then quarter order. Each cursor
+            // now addresses its disjoint range in the stable bucket.
+            uint32_t pos = static_cast<uint32_t>(offset);
+            for (size_t page = 0; page < 256; ++page)
+                for (auto &bin : bins) {
+                    uint32_t count = bin[page];
+                    bin[page] = pos;
+                    pos += count;
+                }
+            for (size_t j = 0; j < step; ++j)
+                for (size_t i = 0; i < streams; ++i) {
+                    const size_t idx = j + step * i;
+                    const size_t at = bins[i][keys[idx]]++;
+                    if constexpr (Encode) output[at] = lows[idx];
+                    else lows[idx] = input[at];
+                }
+            if constexpr (!Encode) {
+                // Gather complete buckets before the interleave so repeated
+                // keys do not serialize the writes into each resource.
+                for (const Span s : lane.spans) {
+                    const size_t i = s.offset - offset;
+                    for (size_t j = 0; j < s.length; ++j) {
+                        output[s.start + 2 * j] = lows[i + j];
+                        output[s.start + 2 * j + 1] = keys[i + j];
+                    }
+                }
+            }
+            return;
         }
-        // Short lanes and allocation failures use the direct permutation.
+    }
+    // Short lanes and allocation failures use the direct permutation.
+    if constexpr (Encode) {
         for (const auto &s : lane.spans)
             for (size_t j = 0; j < s.length; ++j)
                 output[s.offset + s.half + j] = input[s.start + 2 * j + 1];
@@ -377,7 +392,7 @@ static void by_page(const uint8_t *__restrict input, uint8_t *__restrict output,
         next[j] = pos;
         pos += count;
     }
-    for (const auto &s : lane.spans) {
+    for (const auto s : lane.spans) {
         for (size_t j = 0; j < s.length; j += 8) {
             // In long script runs all eight keys are equal. Advance their
             // shared cursor once and expose a contiguous copy to the compiler.
@@ -525,9 +540,10 @@ bool arrange(const std::vector<Region> &rows, const Counts &counts,
                             // search. Start these smaller, expensive jobs
                             // alongside the converter high bytes.
                             if (effort == Effort::Hybrid && rows[begin].group == 2 &&
-                                !plane && length >= kLargeDictionary) {
-                                c.quick = 4;
-                                c.priority = 4 * c.length;
+                                length >= kLargeDictionary) {
+                                c.dictionary_high = plane != 0;
+                                c.quick = plane ? 2 : 4;
+                                c.priority = plane ? 0 : 4 * c.length;
                             } else if (c.converter_window == 20)
                                 c.priority = 5 * c.length;
                             else if (c.converter_window == 21)
@@ -679,10 +695,15 @@ bool pipeline(std::vector<Chunk> &chunks, const std::vector<Lane> &lanes,
         if (!depends) return false;
         jobs.push_back({&lane, planes, dst, depends});
     }
-    // Start longer mixed streams early. Copy-only chunks can wait until
-    // the last jobs. Short dense streams can fill spare worker slots.
+    // Indexed low bytes require both planes before their final lookup.
+    // Favor dense streams on these lanes. Include the stored bytes already
+    // counted by cost(), for a weight of length + 4 * stored.
+    const bool indexed = std::any_of(lanes.begin(), lanes.end(), [](const Lane &lane) {
+        return lane.layout >= 2;
+    });
     for (auto &c : chunks) {
-        if (c.stored * 4 >= c.length) c.priority = 4 * c.length;
+        if (indexed) c.priority = 3 * c.stored;
+        else if (c.stored * 4 >= c.length) c.priority = 4 * c.length;
         else if (c.stored * 8 > c.length) c.priority = c.length;
     }
     std::atomic<uint32_t> done{0};
@@ -726,14 +747,25 @@ static size_t encode_planes(const uint8_t *src, size_t size, uint8_t *dst, unsig
         // bytes with few adjacent repeats are more expensive to compress.
         if (effort == Effort::Hybrid) {
             for (auto &c : chunks) {
-                if (c.length < (1u << 20) || c.converter_window || c.quick == 4 ||
+                if (c.length < (1u << 20) || c.converter_window || c.dictionary_high || c.quick == 4 ||
                     (c.quick == 1 && !c.sample_high)) continue;
                 const size_t repeats = matching_pairs(planes.get() + c.offset, c.length);
                 if (c.long_history && repeats <= kSamplePairs / 4)
                     c.long_history = false;
                 if (c.sample_high) {
-                    if (repeats >= kSamplePairs * 3 / 4) c.quick = 2;
-                    else if (repeats >= kSamplePairs / 2) c.quick = 3;
+                    if (repeats >= kSamplePairs / 2) c.quick = 2;
+                    // Runs of zero padding are cheap to find. Spend a deeper
+                    // search on recurring nonzero pages in mixed string pools.
+                    if (repeats >= kSamplePairs / 2 && repeats < kSamplePairs * 3 / 4) {
+                        size_t zeros = 0;
+                        for (size_t i = 0; i < kSamplePairs; ++i)
+                            zeros += !planes[c.offset + i * c.length / kSamplePairs];
+                        if (zeros < kSamplePairs / 2) {
+                            c.quick = 4;
+                            c.priority = 5 * c.length;
+                            continue;
+                        }
+                    }
                 }
                 if (c.quick > 1)
                     c.priority = (kSamplePairs - repeats) * c.length / (kSamplePairs / 4);
@@ -743,14 +775,15 @@ static size_t encode_planes(const uint8_t *src, size_t size, uint8_t *dst, unsig
             c.encoded.reset(new uint8_t[c.length]);
             size_t stored = c.length;
             c.bytes = planes.get() + c.offset;
-            // Give mixed high bytes a deeper search over 256 KiB. Repetitive
-            // high bytes use a shorter search over twice that history.
-            int window = c.sample_high && c.quick == 3 ? 18 : 22;
+            int window = 22;
             // Bound the deep dictionary search to 512 KiB. Compact mixed
             // tables have fewer long runs and benefit from a wider search.
             if (effort == Effort::Hybrid && c.quick == 4) window = 19;
             if (effort == Effort::Hybrid && c.quick == 2 && !c.converter_window) {
-                if (c.sample_high) window = 19;
+                // Long byte tries have local repetition in their high bytes.
+                // A small history also limits decoder working memory.
+                if (c.dictionary_high) window = 17;
+                else if (c.sample_high) window = 19;
                 else if (c.length < (2u << 20)) c.quick = 3;
                 else window = 20;
             }
@@ -761,7 +794,9 @@ static size_t encode_planes(const uint8_t *src, size_t size, uint8_t *dst, unsig
                 window = c.converter_window;
             }
             // Repetitive resource data can afford a longer history.
-            if (c.table_high) { c.quick = 3; window = 19; }
+            // Shorter searches on offsets keep the final table chunk
+            // from dominating the latency of the parallel batch.
+            if (c.table_high) { c.quick = 2; window = 20; }
             if (c.long_history) { c.quick = 3; window = 21; }
             if (BrotliEncoderCompress(fast ? c.quick : c.quality, window, BROTLI_MODE_GENERIC, c.length,
                                       c.bytes, &stored, c.encoded.get()) && stored < c.length) {
@@ -825,9 +860,33 @@ extern "C" int nop_planes_decode(const uint8_t *src, size_t stored, uint8_t *dst
             order.push_back(&row);
         }
         if (rows[0].start != 0 || rows[0].layout) return 0;
-        std::sort(order.begin(), order.end(), [](const Region *a, const Region *b) {
-            return a->start < b->start;
-        });
+        if (n < 2048) {
+            std::sort(order.begin(), order.end(), [](const Region *a, const Region *b) {
+                return a->start < b->start;
+            });
+        } else {
+            // The 16-byte aligned offsets occupy at most 22 significant bits.
+            // Two stable passes put them in physical order. Collect the counts
+            // on the first read and keep prefix sums within the record cap.
+            constexpr size_t width = 11, bins = 1u << width;
+            static_assert(kRecords <= UINT16_MAX && kMax <= (16u << (2 * width)));
+            std::array<uint16_t, bins> low{}, high{};
+            std::vector<Region *> temp(n);
+            for (const Region *row : order) {
+                ++low[(row->start >> 4) & (bins - 1)];
+                ++high[row->start >> (width + 4)];
+            }
+            uint16_t l = 0, h = 0;
+            for (size_t i = 0; i < bins; ++i) {
+                const uint16_t count_l = low[i], count_h = high[i];
+                low[i] = l;
+                high[i] = h;
+                l += count_l;
+                h += count_h;
+            }
+            for (Region *row : order) temp[low[(row->start >> 4) & (bins - 1)]++] = row;
+            for (Region *row : temp) order[high[row->start >> (width + 4)]++] = row;
+        }
         for (size_t i = 0; i < n; ++i) {
             size_t end = i + 1 < n ? order[i+1]->start : size;
             if (order[i]->start >= end) return 0;

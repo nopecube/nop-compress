@@ -50,17 +50,24 @@ struct Code {
   uint8_t width = 0;
 };
 struct Codes {
-  Code lookup[2][4][256]{};
+  // In sequential scans the low nibble always gives the number of
+  // amplitude bits. Align the code above those bits once per table.
+  // The high five bits store the combined width, zero for a missing code.
+  uint32_t lookup[2][4][256]{};
   bool build(const Scan &scan) {
     for (unsigned ac = 0; ac < 2; ++ac)
       for (unsigned t = 0; t < 4; ++t) {
         const Huffman &h = scan.tables[ac][t];
         for (int i = 1; i <= 16; ++i)
           for (int j = 0; j < h.count[i]; ++j) {
-            auto &c = lookup[ac][t][h.values[h.offset[i] + j]];
-            if (c.width)
+            unsigned symbol = h.values[h.offset[i] + j];
+            auto &c = lookup[ac][t][symbol];
+            if (c)
               return false; // Ambiguous re-encoding.
-            c = Code{uint16_t(h.first[i] + j), uint8_t(i)};
+            // Even unused table entries can have an invalid low nibble.
+            // Only DC categories up to 11 and AC up to 10 can be read.
+            unsigned w = std::min(symbol & 15, 11u);
+            c = ((i + w) << 27) | (unsigned(h.first[i] + j) << w);
           }
       }
     return true;
@@ -97,29 +104,32 @@ struct Emit {
   uint8_t *p, *end;
   uint64_t bits = 0;
   unsigned count = 0;
-  // Flush four bytes at a time unless one needs a stuffed zero. Each
-  // appended code and amplitude pair fits in 27 bits, with at most 31 pending.
+  // Reserve once per MCU or progressive group. Each block has at most
+  // 65 symbols of at most 16 code bits and 13 amplitude bits each.
+  // A 256-byte reservation covers these, up to 7 residual and 7 pad
+  // bits, plus the last overlapping four-byte store.
+  static constexpr unsigned capacity = 4096;
+  unsigned size = 0;
+  uint8_t pending[capacity];
+  Emit(uint8_t *start, uint8_t *limit) : p(start), end(limit) {}
+
   bool append(unsigned v, unsigned width) {
     bits = (bits << width) | v;
     count += width;
-    if (count < 32)
-      return true;
-    count -= 32;
-    const uint32_t wide = uint32_t(bits >> count);
-    if (!((~wide - 0x01010101u) & wide & 0x80808080u)) {
-      if (end - p < 4)
-        return false;
-      p[0] = uint8_t(wide >> 24);
-      p[1] = uint8_t(wide >> 16);
-      p[2] = uint8_t(wide >> 8);
-      p[3] = uint8_t(wide);
-      p += 4;
-      return true;
-    }
-    for (unsigned i = 0; i < 4; ++i)
-      if (!byte(uint8_t(wide >> (24 - 8 * i))))
-        return false;
+    // The pending bits contain up to 7 carried bits and the new
+    // nonempty symbol. Store the first four bytes, advancing only by
+    // the number of complete bytes. Residual bits stay in the register.
+    const uint32_t wide = uint32_t((bits << (64 - count)) >> 32);
+    pending[size] = uint8_t(wide >> 24);
+    pending[size + 1] = uint8_t(wide >> 16);
+    pending[size + 2] = uint8_t(wide >> 8);
+    pending[size + 3] = uint8_t(wide);
+    size += count / 8;
+    count %= 8;
     return true;
+  }
+  bool reserve_blocks(unsigned n) {
+    return n && n <= 10 && (size + 256 * n <= capacity || flush());
   }
   bool byte(uint8_t value) {
     if (p == end)
@@ -132,15 +142,36 @@ struct Emit {
     }
     return true;
   }
-  bool finish() {
-    if (count % 8)
-      return false;
-    while (count) {
-      count -= 8;
-      if (!byte(uint8_t(bits >> count)))
-        return false;
+  // Escape complete bytes in bulk. An unfinished byte may cross a
+  // buffer flush, but never a JPEG restart marker or packet boundary.
+  bool flush() {
+    const uint8_t *q = pending, *limit = q + size;
+    size = 0;
+    while (limit - q >= 8) {
+      uint64_t x;
+      memcpy(&x, q, 8);
+      if (!((~x - 0x0101010101010101ull) & x & 0x8080808080808080ull)) {
+        if (end - p < 8)
+          return false;
+        memcpy(p, &x, 8);
+        p += 8;
+        q += 8;
+      } else {
+        for (unsigned i = 0; i < 8; ++i)
+          if (!byte(*q++))
+            return false;
+      }
     }
+    while (q != limit)
+      if (!byte(*q++))
+        return false;
     return true;
+  }
+  bool finish() {
+    return !count && flush();
+  }
+  bool packed(uint32_t c, unsigned amplitude) {
+    return c && append((c & 0x07ffffffu) | amplitude, c >> 27);
   }
   bool symbol(Code c, unsigned width, unsigned amplitude) {
     return c.width &&
@@ -148,7 +179,7 @@ struct Emit {
   }
   bool pad() {
     unsigned n = (-count) & 7;
-    return append((1u << n) - 1, n) && finish();
+    return (!n || append((1u << n) - 1, n)) && finish();
   }
 };
 
@@ -223,7 +254,7 @@ struct Reader {
     auto symbol = [&](unsigned ac, unsigned table, unsigned ctx) -> int {
       unsigned amplitude;
       int s = read(ctx, amplitude);
-      if (s < 0 || !emit.symbol(codes.lookup[ac][table][s], s & 15, amplitude))
+      if (s < 0 || !emit.packed(codes.lookup[ac][table][s], amplitude))
         return -1;
       return s;
     };
@@ -678,7 +709,9 @@ template <bool Predicted, bool Shared = false> struct CountedReader {
     return true;
   }
   template <bool Count> int read(unsigned ctx, unsigned &amp) {
-    uint64_t &x = states[which];
+    // Commit the lane once, after a possible 32-bit refill.
+    const unsigned idx = which;
+    uint64_t x = states[idx];
     which = (which + 1) & (Predicted ? 3u : 1u);
     unsigned v = entries[ctx * kTotal + (x & (kTotal - 1))].packed;
     x = (x >> kScale) * ((v >> 8) & 4095) + (v >> 20);
@@ -694,6 +727,7 @@ template <bool Predicted, bool Shared = false> struct CountedReader {
       p += refill ? 4 : 0;
     } else if (x < kFloor)
       return -1;
+    states[idx] = x;
     return v ? int(v & 255) : -1;
   }
   bool done() const {
@@ -724,11 +758,11 @@ template <bool Predicted, bool Shared = false> struct CountedReader {
       int delta = unpack_value(width, amp) -
                   predictor.offset(c, first, first_amp);
       unsigned d = category(delta);
-      if (d > 11 || !emit.symbol(codes.lookup[0][scan.dc[c]][d], d,
+      if (d > 11 || !emit.packed(codes.lookup[0][scan.dc[c]][d],
                                  additional(delta, d)))
         return false;
       auto *h = codes.lookup[1][scan.ac[c]];
-      if (!emit.symbol(h[first], first & 15, first_amp))
+      if (!emit.packed(h[first], first_amp))
         return false;
       if (!n)
         return true;
@@ -739,15 +773,15 @@ template <bool Predicted, bool Shared = false> struct CountedReader {
         ctx = Shared ? spectrum(c, pos, left, prior) : spectral(c, pos, left);
         int s = read<false>(ctx, amp);
         prior = s & 15;
-        if (s < 0 || !emit.symbol(h[s], s & 15, amp))
+        if (s < 0 || !emit.packed(h[s], amp))
           return false;
         pos += 1 + (s >> 4);
       }
-      return pos == 64 || (pos < 64 && emit.symbol(h[0], 0, 0));
+      return pos == 64 || (pos < 64 && emit.packed(h[0], 0));
     }
     unsigned amp = 0;
     int d = read<false>(dc_context(c, prev), amp);
-    if (d < 0 || !emit.symbol(codes.lookup[0][scan.dc[c]][d], d, amp))
+    if (d < 0 || !emit.packed(codes.lookup[0][scan.dc[c]][d], amp))
       return false;
     int count = read<true>(count_context(c, prev, d), amp);
     if (count < 0)
@@ -759,11 +793,11 @@ template <bool Predicted, bool Shared = false> struct CountedReader {
       if (pos >= 64)
         return false;
       int s = read<false>(coeff_context(c, pos, left), amp);
-      if (s < 0 || !emit.symbol(h[s], s & 15, amp))
+      if (s < 0 || !emit.packed(h[s], amp))
         return false;
       pos += 1 + (s >> 4);
     }
-    return pos == 64 || (pos < 64 && emit.symbol(h[0], 0, 0));
+    return pos == 64 || (pos < 64 && emit.packed(h[0], 0));
   }
 };
 } // namespace counted
@@ -827,6 +861,8 @@ bool unpack_packet(const Scan &scan, const Codes &codes, const Packet &part,
   unsigned activity[4]{};
   const unsigned stop = part.first + part.units, total = scan.rows * scan.cols;
   for (unsigned i = part.first + 1; i <= stop; ++i) {
+    if (!emit.reserve_blocks(scan.blocks))
+      return false;
     for (unsigned b = 0; b < scan.blocks; ++b) {
       unsigned c = scan.ids[b];
       if (!decoder->block(emit, scan, codes, c, activity[c]))

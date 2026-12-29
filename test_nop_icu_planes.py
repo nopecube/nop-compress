@@ -127,6 +127,33 @@ class ResourcePlanes(unittest.TestCase):
 
     @unittest.skipUnless(hasattr(nop_repack._native, "encode_lane"),
                          "native Brotli encoder not built")
+    def test_permuted_large_offset_index_and_duplicate(self):
+        # Build an NSI2 frame independently. The low bits repeat across
+        # physical ranges. A stable second pass must retain their order.
+        size, step = 16 << 20, 8192
+        starts = list(range(step, size, step))
+        random.Random(815).shuffle(starts)
+        frame = bytearray(struct.pack("<4s4HI", b"NSI2", 1, len(starts), 0, 0, 0))
+        frame += struct.pack(f"<{len(starts)}I", *starts)
+        expected = bytearray(size)
+        for i, start in enumerate(starts):
+            expected[start:start+step] = struct.pack("<H", i + 1) * (step // 2)
+        for group in [[0], starts]:
+            half = len(group) * step // 2
+            parts = (half + (3 << 20) - 1) // (3 << 20)
+            for plane in (0, 1):
+                data = b"".join(expected[s+plane:s+step:2] for s in group)
+                for j in range(parts):
+                    block = data[half*j//parts:half*(j+1)//parts]
+                    packed = nop_repack._native.encode_lane(block)
+                    frame += struct.pack("<I", len(packed)) + packed
+        self.assertEqual(codec.decode(bytes(frame), size), expected)
+        struct.pack_into("<I", frame, 16, starts[-1])
+        with self.assertRaises(ValueError):
+            codec.decode(bytes(frame), size)
+
+    @unittest.skipUnless(hasattr(nop_repack._native, "encode_lane"),
+                         "native Brotli encoder not built")
     def test_reference_frame_stable_page_order_and_restarts(self):
         # Assemble a frame without the ICU encoder. The first two regions
         # share a bucket pass. A byte table, a full 512 Ki-pair block and

@@ -118,6 +118,26 @@ class NativeLanes(unittest.TestCase):
                     with self.assertRaises(ValueError):
                         codec.decode(corrupt, len(raw))
 
+    @unittest.skipUnless(hasattr(nop_repack._native, "encode_stream_hybrid"),
+                         "native hybrid codec not built")
+    def test_hybrid_mixed_column_alphabets_and_partial_tail(self):
+        rng = random.Random(294)
+        # Repeated fields reveal the width. Other columns alternate between
+        # a narrow alphabet and bytes from the full range.
+        raw = b"".join(rng.randbytes(7) + bytes((i % 59, i % 67)) + b"ABCD"
+                       for i in range(82000)) + b"xy"
+        encode = nop_repack._native.encode_stream_hybrid
+        frame = encode(raw, 1)
+        self.assertEqual(frame[:5], b"NSB1\x0d")
+        self.assertEqual(frame, encode(raw, 13))
+        self.assertEqual(codec.decode(frame, len(raw)), raw)
+
+    def test_short_suffixes_across_empty_and_last_lines(self):
+        for tail in range(10):
+            raw = (b"shared/name/alpha\nshared/name/alpha\n\n"
+                   b"shared/name/beta\nshared/name/b\n") * 8200
+            self.roundtrip(raw + b"x" * tail + b"\n", 128)
+
     def test_line_scan_unaligned_terminators_and_invalid_suffixes(self):
         prefix = b"abcdefgh" * 18
         endings = [prefix + b"v" * n + b"\n" for n in range(16)]
