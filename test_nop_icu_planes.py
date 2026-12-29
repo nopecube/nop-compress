@@ -112,6 +112,31 @@ class ResourcePlanes(unittest.TestCase):
 
     @unittest.skipUnless(hasattr(nop_repack._native, "encode_stream_hybrid"),
                          "hybrid native resource codec not built")
+    def test_hybrid_converter_windows_and_noisy_fallback(self):
+        hybrid = nop_repack._native.encode_stream_hybrid
+        frame = hybrid(self.raw, 4)
+        # The fixture ends with two chunks per converter plane. A standard
+        # Brotli header uses low nibbles 9 and 7 for 21- and 20-bit windows.
+        pos = 12 + 4 * sum(struct.unpack_from("<4H", frame, 4))
+        headers = []
+        while pos < len(frame):
+            stored = struct.unpack_from("<I", frame, pos)[0]
+            self.assertGreater(stored, 0)
+            headers.append(frame[pos + 4] & 15)
+            pos += 4 + stored
+        self.assertEqual(pos, len(frame))
+        self.assertEqual(headers[-4:], [9, 9, 7, 7])
+
+        data = bytearray(self.raw)
+        start, end = (5 << 20) + 16, 12 << 20
+        data[start:end] = random.Random(912).randbytes(end - start)
+        raw = bytes(data)
+        frame = hybrid(raw, 1)
+        self.assertEqual(frame, hybrid(raw, 8))
+        self.assertEqual(codec.decode(frame, len(raw)), raw)
+
+    @unittest.skipUnless(hasattr(nop_repack._native, "encode_stream_hybrid"),
+                         "hybrid native resource codec not built")
     def test_hybrid_resource_tables_cross_plane_chunks(self):
         # A split resource with a long table section, plus a second ResB
         # whose physical offset has two names in the package index.

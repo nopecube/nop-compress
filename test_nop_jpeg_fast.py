@@ -31,7 +31,8 @@ uint32_t checksum(const uint8_t *src, size_t n) {
 """, encoding="ascii")
         library = base / "jpeg.so"
         subprocess.run(["cc", "-std=c99", "-O2", "-fPIC", "-shared", "-I",
-                        str(Path(__file__).resolve().parent), driver, "-o", library], check=True)
+                        str(Path(__file__).resolve().parent), driver,
+                        *(["-lz"] if sys.platform == "darwin" else []), "-o", library], check=True)
         native = ctypes.CDLL(str(library))
         cls.checksum = native.checksum
         cls.checksum.argtypes = [ctypes.c_char_p, ctypes.c_size_t]
@@ -78,6 +79,22 @@ uint32_t checksum(const uint8_t *src, size_t n) {
             self.assertGreater(size, 0)
             # The short runs should contribute beyond the two solid spans.
             self.assertGreater(len(data) - size, 2048 + 256 + 3000)
+
+    @unittest.skipUnless(sys.platform == "darwin", "uses system zlib on macOS")
+    def test_skewed_prefix_and_stored_or_periodic_tail(self):
+        rng = random.Random(114)
+        for n in (32768, 65536):
+            prefix = b"\xff\xd8\xff" + bytes(x & 31 for x in rng.randbytes(n - 3))
+            for tail in (b"", b"abcd" * 700, rng.randbytes(65535), rng.randbytes(65536)):
+                data = prefix + tail
+                size = self.check(data)
+                self.assertGreater(size, 0)
+                self.assertGreater(len(data) - size, n // 10)
+        # Misleading samples must fall back safely when the full block is noisy.
+        noisy = bytearray(rng.randbytes(65536))
+        for i in range(0, len(noisy), 1024):
+            noisy[i:i+32] = bytes(x & 31 for x in noisy[i:i+32])
+        self.assertEqual(self.check(bytes(noisy)), 0)
 
     def test_stored_blocks_and_entropy_data(self):
         rng = random.Random(131)

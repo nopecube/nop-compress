@@ -90,6 +90,21 @@ class NativeFontSplit(unittest.TestCase):
         self.assertIsNone(hybrid(raw, 0))
         self.assertIsNone(hybrid(raw[:-1], 4))
 
+    @unittest.skipUnless(hasattr(nop_repack._native, "encode_font_hybrid"), "requires Hybrid encoder")
+    def test_hybrid_opcode_pieces_form_one_portable_stream(self):
+        # 16,384 opcodes per glyph, excluding each PUSHB operand. The
+        # three pieces have uneven lengths and both cuts fall inside glyphs.
+        hints = b"\x01\x2f\x31\x17" * 4095 + b"\x01\x31\x17\xb0\x42"
+        header = struct.pack(">hhhhhHH", 1, 0, 0, 0, 0, 1, len(hints))
+        raw = bytes(self._repeated_glyph(header + hints + b"\x39\x01\0", 257))
+        hybrid = nop_repack._native.encode_font_hybrid
+        frame = hybrid(raw, 6)
+        self.assertIsNotNone(frame)
+        self.assertEqual(frame, hybrid(raw, 1))
+        self.assertEqual(nop_repack._native.decode_font(frame, len(raw)), raw)
+        with patch.object(nop_repack._native, "decode_font", return_value=None):
+            self.assertEqual(nop_font.decode(frame, len(raw)), raw)
+
     def test_vector_flags_repeat_boundaries_and_short_pushes(self):
         # Include every coordinate width and unused high bit. Place runs on
         # either side of a 16-byte batch and an incomplete final batch.

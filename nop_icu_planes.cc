@@ -164,6 +164,7 @@ struct Chunk {
     const uint8_t *bytes = nullptr;
     size_t stored = 0;
     int quality = 6, quick = 1;
+    uint8_t converter_window = 0;
     bool sample_high = false;
     size_t priority = 0;
     std::unique_ptr<uint8_t[]> encoded;
@@ -193,16 +194,16 @@ static void transpose(const uint8_t *__restrict input, uint8_t *__restrict outpu
 }
 
 // Repeated high bytes let the longer match search skip most of the input.
-// Sample at most 512 adjacent pairs, only on resource text high planes.
-bool long_runs(const uint8_t *p, size_t length) {
-    constexpr size_t samples = 512;
-    if (length < samples * 2) return false;
+// Sample at most 512 adjacent pairs in a resource or converter plane.
+constexpr size_t kSamplePairs = 512;
+bool long_runs(const uint8_t *p, size_t length, size_t minimum) {
+    if (length < kSamplePairs * 2) return false;
     size_t equal = 0;
-    for (size_t i = 0; i < samples; ++i) {
-        size_t pos = i * length / samples;
+    for (size_t i = 0; i < kSamplePairs; ++i) {
+        size_t pos = i * length / kSamplePairs;
         equal += p[pos] == p[pos + 1];
     }
-    return equal >= samples * 3 / 4;
+    return equal >= minimum;
 }
 
 struct Lane {
@@ -255,6 +256,11 @@ bool arrange(const std::vector<Region> &rows, const Counts &counts,
                                 if (!plane || table_tail) c.quick = 2;
                                 else c.sample_high = true;
                             }
+                            // The low bytes of large conversion tables have
+                            // more distant matches than the repeated high bytes.
+                            if (effort == Effort::Hybrid && rows[begin].group == 3 &&
+                                c.length >= (1u << 20))
+                                c.converter_window = plane ? 20 : 21;
                             if (c.quick == 2 || (!plane && effort == Effort::Quick))
                                 c.priority = c.length;
                         }
@@ -350,8 +356,13 @@ static size_t encode_planes(const uint8_t *src, size_t size, uint8_t *dst, unsig
             c.encoded.reset(new uint8_t[c.length]);
             size_t stored = c.length;
             c.bytes = planes.get() + c.offset;
-            if (c.sample_high && long_runs(c.bytes, c.length)) c.quick = 2;
-            if (BrotliEncoderCompress(fast ? c.quick : c.quality, 22, BROTLI_MODE_GENERIC, c.length,
+            if (c.sample_high && long_runs(c.bytes, c.length, kSamplePairs * 3 / 4)) c.quick = 2;
+            int window = 22;
+            if (c.converter_window && long_runs(c.bytes, c.length, kSamplePairs / 8)) {
+                c.quick = 4;
+                window = c.converter_window;
+            }
+            if (BrotliEncoderCompress(fast ? c.quick : c.quality, window, BROTLI_MODE_GENERIC, c.length,
                                       c.bytes, &stored, c.encoded.get()) && stored < c.length) {
                 c.stored = stored;
                 c.bytes = c.encoded.get();

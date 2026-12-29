@@ -118,12 +118,70 @@ static inline uint32_t nop_jpeg_adler(const uint8_t *p, size_t n) {
     return b << 16 | a;
 }
 
+#if defined(__APPLE__)
+#include <zlib.h>
+
+/* Bit frequencies can be skewed even where the JPEG
+ * encoder left no short repeating period. Sample a bounded prefix and
+ * hand only the skewed part to the system DEFLATE encoder. */
+static inline size_t nop_jpeg_skew(const uint8_t *p, size_t n) {
+    size_t size = 0;
+    while (size < (64u << 10) && n - size >= 32768) {
+        unsigned ones = 0;
+        for (size_t i = 0; i < 32768; i += 1024) {
+            const uint8_t *q = p + size + i;
+#if defined(__aarch64__) && defined(__ARM_NEON)
+            ones += vaddlvq_u8(vaddq_u8(vcntq_u8(vld1q_u8(q)), vcntq_u8(vld1q_u8(q + 16))));
+#else
+            for (unsigned j = 0; j < 32; ++j)
+                ones += (unsigned)__builtin_popcount(q[j]);
+#endif
+        }
+        /* Leave nearly constant data to the short-period search. */
+        const unsigned bits = 1024 * 8;
+        if (ones < bits / 5 || ones > bits * 4 / 5 ||
+            (ones >= bits * 2 / 5 && ones <= bits * 3 / 5)) break;
+        size += 32768;
+    }
+    return size;
+}
+
+static inline size_t nop_jpeg_prefix(const uint8_t *data, size_t size, uint8_t *dst) {
+    z_stream z;
+    memset(&z, 0, sizeof(z));
+    if (deflateInit2(&z, Z_BEST_SPEED, Z_DEFLATED, -15, 8, Z_DEFAULT_STRATEGY) != Z_OK)
+        return 0;
+    /* Leave room for block headers and checksums. A sync flush emits an
+     * empty stored block and byte-aligns the next raw DEFLATE block. */
+    z.next_in = (Bytef *)data;
+    z.avail_in = (uInt)size;
+    z.next_out = dst;
+    z.avail_out = (uInt)size - 512;
+    size_t stored = 0;
+    if (deflate(&z, Z_SYNC_FLUSH) == Z_OK && !z.avail_in && z.avail_out)
+        stored = z.total_out;
+    deflateEnd(&z);
+    return stored;
+}
+#endif
+
 /* 'out' is a distinct n-byte buffer. Return zero to keep the raw frame. */
 static inline size_t nop_jpeg_fast_deflate(const uint8_t *data, size_t n, uint8_t *out) {
     if (!data || !out || n < 256 || n > (1u << 20)) return 0;
     size_t pos = 0, used = 2, probe = 32;
     int header = 0;
     out[0] = 0x78; out[1] = 1;
+#if defined(__APPLE__)
+    size_t prefix = nop_jpeg_skew(data, n);
+    if (prefix) {
+        size_t stored = nop_jpeg_prefix(data, prefix, out + used);
+        if (stored) {
+            used += stored;
+            pos = prefix;
+            probe = pos + 8;
+        }
+    }
+#endif
     for (;;) {
         size_t start = n, end = n;
         unsigned distance = 0;

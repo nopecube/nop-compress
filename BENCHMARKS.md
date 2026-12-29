@@ -1,6 +1,85 @@
 # NOP Compress benchmarks
 
-[Mixed data](#hybrid-on-mixed-data) · [Hybrid streams](#hybrid-stream-comparison) · [JPEG, ICU and TrueType](#jpeg-icu-and-truetype-on-macos) · [Hybrid on macOS](#hybrid-mode-on-macos) · [macOS CLI speed comparison](#macos-cli-speed-comparison) · [Source build comparison](#source-build-comparison) · [Source measurements (CSV)](docs/source-results.csv)
+[Hybrid codecs](#hybrid-codec-comparison) · [Mixed data](#hybrid-on-mixed-data) · [Hybrid streams](#hybrid-stream-comparison) · [JPEG, ICU and TrueType](#jpeg-icu-and-truetype-on-macos) · [Hybrid on macOS](#hybrid-mode-on-macos) · [macOS CLI speed comparison](#macos-cli-speed-comparison) · [Source build comparison](#source-build-comparison) · [Source measurements (CSV)](docs/source-results.csv)
+
+## Hybrid codec comparison
+
+On December 29, 2026, NOPECUBE LLC tested Hybrid on the same 171 files as the [previous build](#hybrid-on-mixed-data). The folder archive shrank by **321,882 bytes** to **61,576,867 bytes**. That closed 3.80% of the gap to Maximum. The remaining difference was **8,154,439 bytes**. Compared with Fast, Hybrid used 26.55% more time to pack and 0.72% less time to extract.
+
+[1,065 trials](docs/residual-trials.csv) · [Round totals](docs/residual-rounds.csv)
+
+### Where the savings came from
+
+| Input | Previous Hybrid (bytes) | Hybrid (bytes) | Saved (bytes) | Maximum (bytes) |
+|---|---:|---:|---:|---:|
+| JPEG | 15,486,042 | 15,475,796 | 10,246 | 12,300,343 |
+| ICU | 11,173,266 | 11,031,626 | 141,640 | 8,330,309 |
+| TrueType | 13,288,707 | 13,118,711 | 169,996 | 11,480,737 |
+
+- **TrueType.** Hybrid separates the instructions from their operands. For at least 256 KiB of opcodes, it now looks for repeated sequences within a 128 KiB window. It can encode up to three parts in parallel. The result remains a single Brotli stream for this field.
+- **ICU.** Hybrid samples up to 512 adjacent byte pairs in each large converter plane. If at least one in eight pairs matches, it searches for longer matches with a 2 MiB window for low bytes and a 1 MiB window for high bytes.
+- **JPEG.** On macOS, Hybrid samples up to two 32 KiB regions at the start of each block. It tries DEFLATE on a prefix with uneven bit frequencies and keeps the result only if it saves at least 512 bytes there. The rest of the block can still use short repeats or literal bytes. This preserves the original JPEG stream, including metadata. One of the six JPEG archives shrank. The other five kept the same size.
+
+### Why the size gap remains
+
+The six JPEGs, ICU data and TrueType font account for 7,514,744 bytes of the difference on the 27 real inputs. The next two tables sum the individual median times for each group when packed separately. The times include CLI startup. The folder comparison below uses a single invocation per operation.
+
+| Input | Fast pack | Hybrid pack | Fast extract | Hybrid extract |
+|---|---:|---:|---:|---:|
+| JPEG | 53.25 ms | 54.80 ms | 44.23 ms | 45.19 ms |
+| ICU | 55.08 ms | 67.23 ms | 61.86 ms | 61.23 ms |
+| TrueType | 45.51 ms | 55.75 ms | 57.75 ms | 58.25 ms |
+
+| Input | Hybrid pack | Maximum pack | Hybrid extract | Maximum extract | Extra bytes saved by Maximum |
+|---|---:|---:|---:|---:|---:|
+| JPEG | 54.80 ms | 887.64 ms | 45.19 ms | 320.86 ms | 3,175,453 |
+| ICU | 67.23 ms | 1,372.78 ms | 61.23 ms | 436.38 ms | 2,701,317 |
+| TrueType | 55.75 ms | 1,008.46 ms | 58.25 ms | 165.15 ms | 1,637,974 |
+
+### 171 files in one archive
+
+The folder contained 171 files in 28 directories, totaling 105,234,120 bytes. Hybrid beat Fast on packing time in 4 of 51 rounds and on extraction time in 26 of 51. Against TAR + Zstandard -3 the counts were 17 and 51, respectively.
+
+| Configuration | Rounds | Bytes | Pack (s) | Extract (s) | Test (s) |
+|---|---:|---:|---:|---:|---:|
+| NOP Hybrid | 51 | 61,576,867 | 0.1269 | **0.1234** | **0.1285** |
+| Previous Hybrid | 3 | 61,898,749 | 0.1194 | 0.1339 | 0.1317 |
+| NOP Fast | 51 | 64,599,958 | **0.1003** | 0.1243 | 0.1330 |
+| NOP Maximum | 3 | **53,422,428** | 2.7733 | 0.8815 | 0.7852 |
+| TAR + Zstandard -3 | 51 | 67,205,038 | 0.1190 | 0.1644 | 0.1452 |
+
+### 27 individual archives
+
+We archived the same files as 27 inputs. Compared with Fast, Hybrid used 5.83% more time to pack and 2.68% more time to extract. Hybrid beat Fast on packing time in 2 of 9 rounds and on extraction time in 3 of 9. Against TAR + Zstandard -3 the counts were 9 and 9, respectively. By individual median, Hybrid beat TAR + Zstandard -3 on size for 19 inputs, packing time for 24 and extraction time for 23.
+
+| Configuration | Rounds | Bytes | Pack (s) | Extract (s) | Test (s) |
+|---|---:|---:|---:|---:|---:|
+| NOP Hybrid | 9 | 61,575,266 | 0.3901 | 0.3614 | 1.4623 |
+| Previous Hybrid | 3 | 61,897,148 | 0.3963 | 0.3712 | 1.5684 |
+| NOP Fast | 9 | 64,598,357 | **0.3686** | **0.3520** | 1.4714 |
+| NOP Maximum | 3 | **53,422,875** | 6.3614 | 1.5803 | 2.4899 |
+| TAR + Zstandard -3 | 9 | 67,189,136 | 0.4429 | 0.4288 | **0.5993** |
+
+### 28 inputs with the generated CSV directory
+
+Adding a generated CSV directory brought the set to 28 inputs, 40,171 files and 105,699,720 bytes. Compared with Fast, Hybrid used 1.41% less time to pack and 0.63% less time to extract. Hybrid beat Fast on packing time in 2 of 3 rounds and on extraction time in 2 of 3. Against TAR + Zstandard -3 the counts were 3 and 3, respectively.
+
+| Configuration | Rounds | Bytes | Pack (s) | Extract (s) | Test (s) |
+|---|---:|---:|---:|---:|---:|
+| NOP Hybrid | 3 | 61,584,795 | **1.1648** | **1.8443** | 1.5985 |
+| Previous Hybrid | 3 | 61,906,677 | 1.2547 | 2.0356 | 1.7092 |
+| NOP Fast | 3 | 64,622,797 | 1.1814 | 1.8560 | 1.5978 |
+| NOP Maximum | 3 | **53,432,404** | 7.2023 | 3.4220 | 2.6430 |
+| TAR + Zstandard -3 | 3 | 67,436,369 | 2.0309 | 3.7697 | **0.8024** |
+
+### Test setup and verification
+
+- The test machine was an Apple M4 with 10 CPU cores, 16 GiB of memory and macOS 27.2. We ran local CLI builds with optional native codecs, the macOS launcher and embedded CPython 3.12. The public source includes the core and CLI. The native desktop launcher has additional optimizations. Its times and sizes may differ from the Python CLI. Current Store and GitHub downloads are unchanged.
+- We ran `nop c INPUT -o ARCHIVE -m hybrid --no-progress` and substituted `fast` and `max` for the other modes. The reference piped USTAR into `zstd -3 -T0`. Each time includes process startup through exit. Sub-millisecond differences in the folder extraction medians are too small to establish a consistent speed advantage. Testing measures archive verification separately from extraction. Hardware load and storage activity can affect these results.
+- We rotated all five configurations across three complete rounds, then ran another 48 folder rounds and six rounds of real inputs with Fast, Hybrid and TAR + Zstandard -3. Each column shows the median of round totals. The 27-input series excludes case 21, the generated CSV directory. Its first three rounds reuse the corresponding trials from the full set.
+- We checked the source inventories, binaries, archive hashes, directory sets, paths, file sizes and SHA-256 digests. All **632,832 restored-file comparisons** matched across 1,065 archives. This count includes repeated checks. It counts each extraction only once. We also matched the SHA-256 digests of all 261 Fast, Maximum and previous Hybrid archives from the three complete rounds against our earlier run.
+- As extra checks outside these counts, we restored all 171 files with both the previous native reader and the public CLI with native codecs. We also decoded the six JPEG files using standard zlib for the compressed blocks, rebuilt the ICU data from its byte planes, and restored the font with the Python font reader. The ICU and font checks used the standalone Brotli CLI for the compressed streams. All eight SHA-256 digests matched the originals.
+- The CSV files use `prior-hybrid` for the earlier build, `candidate-fast`, `candidate-hybrid` and `candidate-max` for the new build, and `tar-zstd3` for the reference. Raw times are in nanoseconds.
 
 ## Hybrid on mixed data
 

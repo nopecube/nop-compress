@@ -132,11 +132,15 @@ struct EncodePart {
   }
 };
 
+// Flags may occupy two pieces. Opcode searches are more expensive than
+// plain coordinates, so give them up to three independently scheduled jobs.
+constexpr unsigned kOpcodeParts = 3;
+constexpr unsigned kMaxParts = kLanes + 1 + (kOpcodeParts - 1);
+
 struct EncodeJobs {
   std::array<Bytes, kLanes> raw;
-  // Only the flag lane may split into two parts.
-  std::array<EncodePart, kLanes + 1> parts;
-  std::array<EncodePart*, kLanes + 1> order;
+  std::array<EncodePart, kMaxParts> parts;
+  std::array<EncodePart*, kMaxParts> order;
   unsigned count = 0;
   std::atomic<unsigned> next{0};
   std::atomic<bool> ok{true};
@@ -151,9 +155,9 @@ bool encode_part(EncodePart& part, const Bytes& lane) {
                                  part.length, input, &part.stored, output) &&
            part.stored && part.stored <= capacity;
   }
-  // FLUSH byte-aligns the first part. STREAM_OFFSET omits the second
-  // header, so both readers still see a single, ordinary Brotli stream.
-  const bool last = part.offset != 0;
+  // FLUSH byte-aligns every non-final part. STREAM_OFFSET omits all
+  // subsequent headers. Both readers see one ordinary Brotli stream.
+  const bool last = part.offset + part.length == lane.size();
   auto* state = BrotliEncoderCreateInstance(nullptr, nullptr, nullptr);
   if (!state) return false;
   size_t avail = part.length, left = part.stored;
@@ -726,16 +730,26 @@ static size_t encode_font(const uint8_t* data, size_t size, uint8_t* dst,
     raw += n;
     if (!n) continue;
     // Preserve the fast profile on high-entropy coordinates and operands.
-    // For Hybrid, spend more search on flags and compact font tables.
+    // Hybrid uses stronger searches on flags, opcodes and compact tables.
     int quality = i == 9 ? 0 : (i == 0 || i == 2 || i == 4) ? 2 : 1;
     int window = (i == 0 || i == 1 || i == 13) ? 16 : 20;
+    unsigned parts = 1;
     if (hybrid) {
       if (i == 5 || (i == 0 && n <= (1u << 20))) quality = 4;
+      if (i == 5 && n >= (1u << 20)) parts = 2;
+      if (i == 9 && n >= (256u << 10)) {
+        // PUSH operands have already been removed. Repeated instruction
+        // sequences tend to be local. Use a 128 KiB history and a target
+        // of 2 MiB per job, with the same cuts for all worker counts.
+        quality = 2;
+        window = 17;
+        constexpr size_t target = 2u << 20;
+        parts = std::min<size_t>(kOpcodeParts, (n + target - 1) / target);
+      }
       // Keep small metadata local. Larger coordinate and operand lanes
       // can exploit longer matches without a deeper quality search.
       if (i == 6 || i == 7 || i == 11) window = 21;
     }
-    const unsigned parts = (hybrid && i == 5 && n >= (1u << 20)) ? 2 : 1;
     for (unsigned j = 0; j < parts; ++j) {
       auto& part = jobs.parts[jobs.count];
       jobs.order[jobs.count++] = &part;
