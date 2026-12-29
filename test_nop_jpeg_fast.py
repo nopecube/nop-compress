@@ -25,11 +25,18 @@ class FastJpeg(unittest.TestCase):
 size_t pack(const uint8_t *src, size_t n, uint8_t *out) {
     return nop_jpeg_fast_deflate(src, n, out);
 }
+uint32_t checksum(const uint8_t *src, size_t n) {
+    return nop_jpeg_adler(src, n);
+}
 """, encoding="ascii")
         library = base / "jpeg.so"
         subprocess.run(["cc", "-std=c99", "-O2", "-fPIC", "-shared", "-I",
                         str(Path(__file__).resolve().parent), driver, "-o", library], check=True)
-        cls.pack = ctypes.CDLL(str(library)).pack
+        native = ctypes.CDLL(str(library))
+        cls.checksum = native.checksum
+        cls.checksum.argtypes = [ctypes.c_char_p, ctypes.c_size_t]
+        cls.checksum.restype = ctypes.c_uint32
+        cls.pack = native.pack
         cls.pack.argtypes = [ctypes.c_char_p, ctypes.c_size_t, ctypes.c_void_p]
         cls.pack.restype = ctypes.c_size_t
 
@@ -44,6 +51,12 @@ size_t pack(const uint8_t *src, size_t n, uint8_t *out) {
             self.assertTrue(dec.eof)
             self.assertEqual(dec.unused_data, b"")
         return size
+
+    def test_adler_matches_zlib_at_vector_and_modulus_boundaries(self):
+        rng = random.Random(943)
+        for n in (0, 1, 63, 64, 65, 5503, 5504, 5505, 11008, 11071, 1 << 20):
+            for data in (bytes(n), b"\xff" * n, rng.randbytes(n)):
+                self.assertEqual(self.checksum(data, n), zlib.adler32(data))
 
     def test_all_short_periods_and_length_boundaries(self):
         rng = random.Random(83)

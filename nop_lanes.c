@@ -10,6 +10,20 @@
 #define HEADER 9u
 #define LINES 128u
 
+#if defined(__BYTE_ORDER__) && __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__ && defined(__GNUC__)
+/* One high bit per byte that can end a valid ASCII run. The first marked
+   byte is exact even when subtraction propagates a borrow to later bytes. */
+static inline unsigned ascii_span(const uint8_t *p) {
+    uint64_t x;
+    memcpy(&x, p, 8);
+    const uint64_t ones = UINT64_C(0x0101010101010101);
+    uint64_t lf = x ^ (ones * 10u);
+    uint64_t end = (x | ((x - ones) & ~x) | ((lf - ones) & ~lf)) & (ones << 7);
+    return end ? (unsigned)__builtin_ctzll(end) >> 3 : 8;
+}
+#define NOP_WORD_SCAN 1
+#endif
+
 /* Replace each LF by a marker before the line's uncopied suffix. A marker
    records how many bytes of the preceding line are repeated. Only ASCII
    with a final LF qualifies, so suffix bytes never look like markers. */
@@ -18,16 +32,39 @@ static size_t prefix_lines(const uint8_t *src, size_t n, uint8_t *dst) {
     size_t prev = 0, length = 0, pos = 0, out = 0;
     while (pos < n) {
         size_t start = pos, same = 0;
+#ifdef NOP_WORD_SCAN
+        while (n - pos >= 8) {
+            unsigned step = ascii_span(src + pos);
+            pos += step;
+            if (step != 8) break;
+        }
+#endif
         while (src[pos] != '\n') {
             if (src[pos] >= 128 || !src[pos]) return 0;
             ++pos;
         }
+#ifdef NOP_WORD_SCAN
+        if (n - start >= 8) {
+            uint64_t a, b;
+            memcpy(&a, src + prev, 8);
+            memcpy(&b, src + start, 8);
+            same = a == b ? 8 : (size_t)__builtin_ctzll(a ^ b) >> 3;
+            if (same > length) same = length;
+            if (same > pos - start) same = pos - start;
+        }
+#endif
         while (same < length && same < pos-start && same < 127 &&
                src[prev+same] == src[start+same]) ++same;
         length = pos-start;
         prev = start;
         dst[out++] = (uint8_t)(LINES + same);
-        memcpy(dst+out, src+start+same, length-same);
+#ifdef NOP_WORD_SCAN
+        /* The next record overwrites any bytes beyond the actual suffix. */
+        if (length-same <= 8 && n - start - same >= 8 && n - out >= 8)
+            memcpy(dst+out, src+start+same, 8);
+        else
+#endif
+            memcpy(dst+out, src+start+same, length-same);
         out += length-same;
         ++pos;
         if (pos >= 32768 && out > pos - pos/8) return 0;
@@ -41,6 +78,13 @@ static int restore_lines(const uint8_t *src, size_t n, uint8_t *dst, size_t expe
         if (src[pos] < LINES) return 0;
         unsigned same = src[pos++] - LINES;
         size_t start = pos;
+#ifdef NOP_WORD_SCAN
+        while (n - pos >= 8) {
+            unsigned step = ascii_span(src + pos);
+            pos += step;
+            if (step != 8) break;
+        }
+#endif
         while (pos < n && src[pos] < LINES) {
             if (src[pos] == '\n' || !src[pos]) return 0;
             ++pos;
@@ -108,8 +152,22 @@ static size_t encode_lanes(const uint8_t *src, size_t size, uint8_t *dst, int ef
     }
     size_t stored = size - HEADER - 1;
     int quality = effort ? 2 : (width == 1 || width == LINES) ? 6 : 4;
-    int ok = BrotliEncoderCompress(quality, 22, BROTLI_MODE_GENERIC, used,
-                                   work ? work : src, &stored, dst + HEADER);
+    const uint8_t *input = work ? work : src;
+    int ok = 0;
+#if defined(__APPLE__)
+    /* Large streams can pay for a deeper search with independent encoders.
+       Keep the existing single-stream layout and retry normally if a
+       segment would exceed its share of the destination buffer. */
+    if (effort == 2 && used >= (1u << 20)) {
+        size_t group = (used + 3) / 4;
+        const size_t bytes = encode_segments(input, used, dst + HEADER, stored,
+                                             group, 4, workers, 0, (unsigned)group,
+                                             tar ? 5 : 4);
+        if (bytes) { stored = bytes; ok = 1; }
+    }
+#endif
+    if (!ok) ok = BrotliEncoderCompress(quality, 22, BROTLI_MODE_GENERIC, used,
+                                       input, &stored, dst + HEADER);
     free(work);
     if (!ok || !stored || stored >= size - HEADER) return 0;
     memcpy(dst, "NSB1", 4);

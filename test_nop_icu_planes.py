@@ -130,6 +130,29 @@ class ResourcePlanes(unittest.TestCase):
         self.assertEqual(frame, hybrid(raw, 8))
         self.assertEqual(codec.decode(frame, len(raw)), raw)
 
+    @unittest.skipUnless(hasattr(nop_repack._native, "encode_stream_hybrid"),
+                         "hybrid native resource codec not built")
+    def test_hybrid_short_spans_and_plane_tails(self):
+        # Split the first converter into records with 8, 16, 24, 32 and
+        # 40 byte pairs so vectorized copies also see short tails.
+        data = bytearray(self.raw)
+        start = 5 << 20
+        count = struct.unpack_from("<I", data, 32)[0]
+        for i, pairs in enumerate((8, 16, 24, 32, 40), count):
+            start += 2 * pairs
+            name = 128 + 16 * i
+            data[name:name+7] = b"group/%d" % i
+            struct.pack_into("<II", data, 36 + 8*i, name - 32, start - 32)
+            data[start+2:start+4] = b"\xda\x27"
+            data[start+12:start+16] = b"cnvt"
+        struct.pack_into("<I", data, 32, count + 5)
+        raw = bytes(data)
+        hybrid = nop_repack._native.encode_stream_hybrid
+        frame = hybrid(raw, 1)
+        self.assertEqual(struct.unpack_from("<H", frame, 10)[0], 6)
+        self.assertEqual(frame, hybrid(raw, 8))
+        self.assertEqual(codec.decode(frame, len(raw)), raw)
+
     @unittest.skipUnless(hasattr(nop_repack._native, "encode_stream_fast"),
                          "fast native resource codec not built")
     def test_record_splits_and_partial_last_lane_are_deterministic(self):

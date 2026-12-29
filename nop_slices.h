@@ -94,14 +94,13 @@ typedef struct {
 } slice_task;
 
 #if defined(__APPLE__)
-/* Each segment contains an entire stripe of every subtype. Flush the
-   nonfinal segments at byte boundaries and omit subsequent Brotli headers.
-   The result is one normal stream per family, read by existing decoders. */
+/* Flush nonfinal segments at byte boundaries and omit subsequent Brotli
+   headers. Existing readers see one normal stream. */
 typedef struct {
     const uint8_t *src;
     uint8_t *dst;
     size_t start, size, capacity, stored;
-    unsigned postfix;
+    unsigned postfix, hint, quality;
     BrotliEncoderOperation op;
 } slice_segment;
 
@@ -112,10 +111,12 @@ static void encode_segment(void *context, size_t index) {
     const uint8_t *src = part->src + part->start;
     uint8_t *dst = part->dst + part->start;
     size_t left = part->size, available = part->capacity;
-    int ok = BrotliEncoderSetParameter(state, BROTLI_PARAM_QUALITY, 5) &&
+    /* Bound the encoder's ring while keeping multiple subtypes in reach. */
+    int ok = BrotliEncoderSetParameter(state, BROTLI_PARAM_QUALITY, part->quality) &&
              BrotliEncoderSetParameter(state, BROTLI_PARAM_NPOSTFIX, part->postfix) &&
-             BrotliEncoderSetParameter(state, BROTLI_PARAM_LGWIN, 22) &&
-             BrotliEncoderSetParameter(state, BROTLI_PARAM_SIZE_HINT, (uint32_t)left) &&
+             BrotliEncoderSetParameter(state, BROTLI_PARAM_LGWIN, 21) &&
+             BrotliEncoderSetParameter(state, BROTLI_PARAM_LGBLOCK, 17) &&
+             BrotliEncoderSetParameter(state, BROTLI_PARAM_SIZE_HINT, part->hint) &&
              BrotliEncoderSetParameter(state, BROTLI_PARAM_STREAM_OFFSET, (uint32_t)part->start) &&
              BrotliEncoderCompressStream(state, part->op, &left, &src, &available, &dst, NULL) &&
              !left && !BrotliEncoderHasMoreOutput(state) &&
@@ -135,35 +136,47 @@ static void segment_worker(void *context, size_t index) {
         encode_segment(jobs->parts, index);
 }
 
-static int parallel_slices(slice_task *t, const uint8_t *buf) {
-    const size_t group = STRIPE * (t->last - t->first);
-    /* Merge short tails to retain context and cap the number of encoders. */
-    const size_t count = (t->raw + group - 1 - (group >> 2)) / group;
+static size_t encode_segments(const uint8_t *buf, size_t size, uint8_t *dst,
+                              size_t cap, size_t group, size_t count, unsigned workers,
+                              unsigned postfix, unsigned hint, unsigned quality) {
     slice_segment parts[4];
-    if (count < 2 || count > 4 || (count - 1) * group >= t->packed) return 0;
-    /* Favor four-byte-aligned distances for ARM instructions. */
-    int x86 = t->s->x86[t->first];
+    if (!workers || count < 2 || count > 4 ||
+        (count - 1) * group >= cap || (count - 1) * group >= size) return 0;
     for (size_t i = 0; i < count; ++i) {
         int last = i + 1 == count;
         size_t start = i * group;
         parts[i] = (slice_segment){
-            buf, t->dst, start, last ? t->raw - start : group,
-            last ? t->packed - start : group, 0,
-            x86 ? 0 : 2,
+            buf, dst, start, last ? size - start : group,
+            last ? cap - start : group, 0,
+            postfix, hint, quality,
             last ? BROTLI_OPERATION_FINISH : BROTLI_OPERATION_FLUSH
         };
     }
     /* Keep identical segment boundaries even for a single worker. */
-    segment_jobs jobs = {parts, count, t->workers < count ? t->workers : count};
+    segment_jobs jobs = {parts, count, workers < count ? workers : count};
     if (jobs.workers == 1) segment_worker(&jobs, 0);
     else dispatch_apply_f(jobs.workers, DISPATCH_APPLY_AUTO, &jobs, segment_worker);
     size_t total = 0;
     for (size_t i = 0; i < count; ++i) {
         if (!parts[i].stored) return 0;
-        if (i) memmove(t->dst + total, t->dst + parts[i].start, parts[i].stored);
+        if (i) memmove(dst + total, dst + parts[i].start, parts[i].stored);
         total += parts[i].stored;
     }
-    t->packed = total;
+    return total;
+}
+
+static int parallel_slices(slice_task *t, const uint8_t *buf) {
+    const size_t group = STRIPE * (t->last - t->first);
+    /* Merge short tails to retain context and cap the number of encoders. */
+    const size_t count = (t->raw + group - 1 - (group >> 2)) / group;
+    /* ARM's four-byte-aligned instructions benefit from a match table
+       sized for one stripe. Use the full group for variable-width x86.
+       Keep all Brotli parameters except the offset constant per family. */
+    int x86 = t->s->x86[t->first];
+    size_t stored = encode_segments(buf, t->raw, t->dst, t->packed, group, count, t->workers,
+                                    x86 ? 0 : 2, x86 ? (unsigned)group : STRIPE, 5);
+    if (!stored) return 0;
+    t->packed = stored;
     return 1;
 }
 #endif

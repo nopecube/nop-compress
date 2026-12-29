@@ -164,6 +164,7 @@ struct Chunk {
     const uint8_t *bytes = nullptr;
     size_t stored = 0;
     int quality = 6, quick = 1;
+    bool sample_high = false;
     size_t priority = 0;
     std::unique_ptr<uint8_t[]> encoded;
     size_t cost() const { return length + stored + priority; }
@@ -176,8 +177,10 @@ struct Span {
     size_t start, offset, half, length;
 };
 
+// Copy the bounds so writes to byte buffers cannot alias loop metadata.
+// This lets the compiler vectorize both directions of the permutation.
 template<bool Encode>
-static void transpose(const uint8_t *__restrict input, uint8_t *__restrict output, const Span &s) {
+static void transpose(const uint8_t *__restrict input, uint8_t *__restrict output, Span s) {
     for (size_t j = 0; j < s.length; ++j) {
         if constexpr (Encode) {
             output[s.offset + j] = input[s.start + 2 * j];
@@ -187,6 +190,19 @@ static void transpose(const uint8_t *__restrict input, uint8_t *__restrict outpu
             output[s.start + 2 * j + 1] = input[s.offset + s.half + j];
         }
     }
+}
+
+// Repeated high bytes let the longer match search skip most of the input.
+// Sample at most 512 adjacent pairs, only on resource text high planes.
+bool long_runs(const uint8_t *p, size_t length) {
+    constexpr size_t samples = 512;
+    if (length < samples * 2) return false;
+    size_t equal = 0;
+    for (size_t i = 0; i < samples; ++i) {
+        size_t pos = i * length / samples;
+        equal += p[pos] == p[pos + 1];
+    }
+    return equal >= samples * 3 / 4;
 }
 
 struct Lane {
@@ -232,13 +248,13 @@ bool arrange(const std::vector<Region> &rows, const Counts &counts,
                             (rows[begin].group == 0 && c.length <= (2u << 20)))
                             c.quick = 2;
                         if (effort != Effort::Standard) {
-                            // The sorted resource group ends with 32-bit tables.
-                            // Their odd bytes need a longer search than UTF-16
-                            // high bytes. Limit that extra work to the last chunk.
+                            // Prioritize the low plane and the 32-bit table tail.
+                            // Sample the remaining high bytes after transposition.
                             const bool table_tail = i + 1 == parts && rows[begin+n-1].section == 2;
-                            if (effort == Effort::Hybrid && rows[begin].group == 1 &&
-                                (!plane || table_tail))
-                                c.quick = 2;
+                            if (effort == Effort::Hybrid && rows[begin].group == 1) {
+                                if (!plane || table_tail) c.quick = 2;
+                                else c.sample_high = true;
+                            }
                             if (c.quick == 2 || (!plane && effort == Effort::Quick))
                                 c.priority = c.length;
                         }
@@ -334,6 +350,7 @@ static size_t encode_planes(const uint8_t *src, size_t size, uint8_t *dst, unsig
             c.encoded.reset(new uint8_t[c.length]);
             size_t stored = c.length;
             c.bytes = planes.get() + c.offset;
+            if (c.sample_high && long_runs(c.bytes, c.length)) c.quick = 2;
             if (BrotliEncoderCompress(fast ? c.quick : c.quality, 22, BROTLI_MODE_GENERIC, c.length,
                                       c.bytes, &stored, c.encoded.get()) && stored < c.length) {
                 c.stored = stored;

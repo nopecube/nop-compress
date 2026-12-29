@@ -90,6 +90,30 @@ class NativeFontSplit(unittest.TestCase):
         self.assertIsNone(hybrid(raw, 0))
         self.assertIsNone(hybrid(raw[:-1], 4))
 
+    def test_vector_flags_repeat_boundaries_and_short_pushes(self):
+        # Include every coordinate width and unused high bit. Place runs on
+        # either side of a 16-byte batch and an incomplete final batch.
+        singles = bytes(f for f in range(256) if not f & 8)
+        flags = singles[:15] + b"\x39\xff" + singles[15:47] + b"\x0f\x02" + singles[47:]
+        points = len(singles) + 256 + 3
+        hints = (b"\x40\x00\x41\x00" + b"".join(
+            bytes([0xb0 + i]) + bytes(range(i + 1)) for i in range(8)))
+        head = struct.pack(">hhhhhHH", 1, 0, 0, 0, 0, points - 1, len(hints))
+        coords = bytes(range(131)) * 2
+        glyph = head + hints + flags + coords
+        raw = bytes(self._repeated_glyph(glyph, 1024))
+        g, gs, lanes = nop_font._split(raw)
+        self.assertEqual(nop_repack._native.split_font(raw, g, gs), lanes)
+        frame = nop_repack._native.encode_font_fast(raw, 4)
+        self.assertIsNotNone(frame)
+        self.assertEqual(nop_repack._native.decode_font(frame, len(raw)), raw)
+        with patch.object(nop_repack._native, "decode_font", return_value=None):
+            self.assertEqual(nop_font.decode(frame, len(raw)), raw)
+        # The last flag now starts a repeat longer than the one point left.
+        last = g + len(head) + len(hints) + len(flags) - 1
+        bad = raw[:last] + b"\x39\xff" + raw[last+2:]
+        self.assertIsNone(nop_repack._native.encode_font_fast(bad, 4))
+
     def test_quick_parallel_glyph_splits_preserve_cross_boundary_pushes(self):
         # Equal-sized glyphs put an exact boundary halfway through the table.
         # The format stores one continuous instruction stream across glyphs.

@@ -7,6 +7,10 @@
 #include <dispatch/dispatch.h>
 #include <zlib.h>
 
+#if defined(__aarch64__)
+#include <arm_neon.h>
+#endif
+
 #include <algorithm>
 #include <array>
 #include <atomic>
@@ -255,6 +259,8 @@ bool split_hints(const Bytes& hints, Bytes* fields) {
   fields[11].resize(hints.size());
   size_t values = 0;
   fields[10].reserve(hints.size() / 32);
+  fields[12].reserve(hints.size() / 16);
+  fields[13].reserve(hints.size() / 16);
   size_t pos = 0, ops = 0;
   while (pos < hints.size()) {
     uint8_t op = hints[pos++];
@@ -277,7 +283,13 @@ bool split_hints(const Bytes& hints, Bytes* fields) {
       }
     } else {
       if (n > hints.size() - pos) return false;
-      std::memcpy(fields[11].data() + values, hints.data() + pos, n);
+      // Fixed byte pushes are at most eight bytes. The destination is
+      // hints.size() bytes and values <= pos. Future pushes overwrite
+      // any unused suffix, and the final resize drops the remainder.
+      if (n <= 8 && hints.size() - pos >= 8)
+        std::memcpy(fields[11].data() + values, hints.data() + pos, 8);
+      else
+        std::memcpy(fields[11].data() + values, hints.data() + pos, n);
       pos += n;
       values += n;
     }
@@ -328,7 +340,12 @@ bool join_hints(const Lane* fields, uint8_t* out) {
       }
     } else {
       if (n > values.size - vi) return false;
-      std::memcpy(out, values.data + vi, n);
+      // Each remaining value contributes one byte to this output range.
+      // An eight-byte copy therefore stays inside both bounds.
+      if (n <= 8 && values.size - vi >= 8)
+        std::memcpy(out, values.data + vi, 8);
+      else
+        std::memcpy(out, values.data + vi, n);
       out += n;
       vi += n;
     }
@@ -409,6 +426,57 @@ bool restore_hints(const Lane* fields, uint8_t* out) {
   return true;
 }
 
+// A coordinate needs one byte when short, otherwise zero for a repeated
+// coordinate or two for a signed delta. The ignored low bit is on-curve.
+constexpr std::array<uint8_t, 32> coordinate_widths() {
+  std::array<uint8_t, 32> table{};
+  for (unsigned i = 0; i < 32; ++i) {
+    const unsigned x = (i & 1) ? 1 : (i & 8) ? 0 : 2;
+    const unsigned y = (i & 2) ? 1 : (i & 16) ? 0 : 2;
+    table[i] = x | (y << 4);
+  }
+  return table;
+}
+
+bool coordinate_lengths(const uint8_t* flags, size_t available, size_t points,
+                        size_t& k, size_t& x, size_t& y) {
+  static constexpr auto sizes = coordinate_widths();
+#if defined(__aarch64__)
+  const uint8x16x2_t lookup = vld1q_u8_x2(sizes.data());
+#endif
+  while (points) {
+#if defined(__aarch64__)
+    // A run introduces an extra byte. Only batch complete groups of
+    // sixteen individual flags. A repeat falls back to scalar parsing.
+    if (points >= 16 && available - k >= 16) {
+      const auto input = vld1q_u8(flags + k);
+      if (!vmaxvq_u8(vandq_u8(input, vdupq_n_u8(8)))) {
+        const auto keys = vandq_u8(vshrq_n_u8(input, 1), vdupq_n_u8(31));
+        const auto bytes = vqtbl2q_u8(lookup, keys);
+        x += vaddvq_u8(vandq_u8(bytes, vdupq_n_u8(15)));
+        y += vaddvq_u8(vshrq_n_u8(bytes, 4));
+        points -= 16;
+        k += 16;
+        continue;
+      }
+    }
+#endif
+    if (k >= available) return false;
+    const unsigned f = flags[k++];
+    unsigned count = 1;
+    if (f & 8) {
+      if (k >= available) return false;
+      count += flags[k++];
+      if (count > points) return false;
+    }
+    points -= count;
+    const unsigned bytes = sizes[(f >> 1) & 31];
+    x += count * (bytes & 15);
+    y += count * (bytes >> 4);
+  }
+  return true;
+}
+
 bool glyphs(const Layout& font, Lane* fields, Lane hints, uint8_t* glyph, size_t gs) {
   const Lane& heads = fields[1];
   const Lane& ends = fields[2];
@@ -446,22 +514,7 @@ bool glyphs(const Layout& font, Lane* fields, Lane hints, uint8_t* glyph, size_t
     Lane& flags = fields[5];
     size_t available = std::min(flags.size, size_t(end - p));
     size_t k = 0, x = 0, y = 0;
-    while (points) {
-      if (k >= available) return false;
-      unsigned f = flags.data[k++];
-      unsigned count = 1;
-      if (f & 8) {
-        if (k >= available) return false;
-        count += flags.data[k++];
-      }
-      if (count > points) return false;
-      points -= count;
-      // A short coordinate takes one byte. Otherwise a repeated
-      // coordinate takes zero bytes and a signed delta takes two.
-      constexpr uint8_t coordinate_bytes[4] = {2, 1, 0, 1};
-      x += count * coordinate_bytes[((f >> 1) & 1) | ((f >> 3) & 2)];
-      y += count * coordinate_bytes[((f >> 2) & 1) | ((f >> 4) & 2)];
-    }
+    if (!coordinate_lengths(flags.data, available, points, k, x, y)) return false;
     if (k + x + y > size_t(end - p) || !flags.copy(p, k)) return false;
     p += k;
     if (!fields[6].copy(p, x) || !fields[7].copy(p + x, y)) return false;
@@ -511,23 +564,9 @@ bool split_range(const uint8_t* glyf, const Layout& font, size_t first,
     append(hints, p, n);
     p += n;
     const uint8_t* flags = p;
-    size_t x = 0, y = 0;
-    while (points) {
-      if (p == end) return false;
-      unsigned f = *p++;
-      unsigned count = 1;
-      if (f & 8) {
-        if (p == end) return false;
-        count += *p++;
-      }
-      if (count > points) return false;
-      points -= count;
-      // A short coordinate takes one byte. Otherwise a repeated
-      // coordinate takes zero bytes and a signed delta takes two.
-      constexpr uint8_t coordinate_bytes[4] = {2, 1, 0, 1};
-      x += count * coordinate_bytes[((f >> 1) & 1) | ((f >> 3) & 2)];
-      y += count * coordinate_bytes[((f >> 2) & 1) | ((f >> 4) & 2)];
-    }
+    size_t k = 0, x = 0, y = 0;
+    if (!coordinate_lengths(flags, end - p, points, k, x, y)) return false;
+    p += k;
     if (x + y > size_t(end - p)) return false;
     append(fields[5], flags, p - flags);
     append(fields[6], p, x);
@@ -560,7 +599,10 @@ void split_group(void* context, size_t i) try {
 // order inside each channel regardless of the dispatch order.
 void merge_group(void* context, size_t worker) try {
   auto& groups = *static_cast<SplitGroups*>(context);
-  for (size_t lane = worker + 1; lane < kLanes; lane += groups.count) {
+  // Distribute the large instruction streams and glyph data first.
+  constexpr unsigned order[] = {9, 11, 5, 6, 7, 1, 2, 12, 13, 4, 3, 10, 8};
+  for (size_t job = worker; job < kLanes - 1; job += groups.count) {
+    const unsigned lane = order[job];
     size_t total = 0;
     for (size_t i = 0; i < groups.count; ++i) total += groups.part[i][lane].size();
     groups.fields[lane].reserve(total);
@@ -568,6 +610,7 @@ void merge_group(void* context, size_t worker) try {
       const auto& part = groups.part[i][lane];
       if (!part.empty()) append(groups.fields[lane], part.data(), part.size());
     }
+    if (lane == 1 || lane == 2) transpose(groups.fields[lane], lane == 1 ? 10 : 2);
   }
 } catch (...) {
   static_cast<SplitGroups*>(context)->ok[worker] = false;
@@ -587,6 +630,7 @@ bool split_all(const uint8_t* data, size_t size, size_t start, size_t length,
     if (right < left || right > length) return false;
     left = right;
   }
+  fields[0].reserve(size - length);
   append(fields[0], data, start);
   append(fields[0], glyf + length, size - start - length);
   bool complete = false;
@@ -615,8 +659,10 @@ bool split_all(const uint8_t* data, size_t size, size_t start, size_t length,
   for (unsigned i = 9; i < kLanes; ++i) hints += fields[i].size();
   if (hints < size / 16) return false;
   append(fields[8], glyf + left, length - left);
-  transpose(fields[1], 10);
-  transpose(fields[2], 2);
+  if (!complete) {
+    transpose(fields[1], 10);
+    transpose(fields[2], 2);
+  }
   return true;
 }
 }  // namespace
@@ -685,7 +731,9 @@ static size_t encode_font(const uint8_t* data, size_t size, uint8_t* dst,
     int window = (i == 0 || i == 1 || i == 13) ? 16 : 20;
     if (hybrid) {
       if (i == 5 || (i == 0 && n <= (1u << 20))) quality = 4;
-      if (i == 0) window = 20;
+      // Keep small metadata local. Larger coordinate and operand lanes
+      // can exploit longer matches without a deeper quality search.
+      if (i == 6 || i == 7 || i == 11) window = 21;
     }
     const unsigned parts = (hybrid && i == 5 && n >= (1u << 20)) ? 2 : 1;
     for (unsigned j = 0; j < parts; ++j) {

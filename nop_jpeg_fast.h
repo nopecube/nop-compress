@@ -79,6 +79,27 @@ static inline uint32_t nop_jpeg_adler(const uint8_t *p, size_t n) {
     while (n) {
         size_t run = n < 5504 ? n : 5504;
         n -= run;
+#if defined(__aarch64__) && defined(__ARM_NEON) && defined(__ARM_FEATURE_DOTPROD)
+        /* For each 64-byte group, sum the bytes and their contributions
+         * to b. Keep the running sums in lanes until the modulus step. */
+        const uint8x16_t w = {16,15,14,13,12,11,10,9,8,7,6,5,4,3,2,1};
+        const uint8x16_t ones = vdupq_n_u8(1);
+        uint32x4_t sums = vdupq_n_u32(0), weighted = vdupq_n_u32(0);
+        uint32x4_t prior = vdupq_n_u32(0);
+        b += (uint32_t)(run & ~(size_t)63) * a;
+        while (run >= 64) {
+            prior = vaddq_u32(prior, sums);
+            for (unsigned i = 0; i < 64; i += 16) {
+                const uint8x16_t block = vld1q_u8(p + i);
+                sums = vdotq_u32(sums, block, ones);
+                weighted = vdotq_u32(weighted, block, vaddq_u8(w, vdupq_n_u8(48 - i)));
+            }
+            p += 64;
+            run -= 64;
+        }
+        b += vaddvq_u32(vaddq_u32(weighted, vshlq_n_u32(prior, 6)));
+        a += vaddvq_u32(sums);
+#else
         while (run >= 64) {
             uint32_t sum = 0, weighted = 0;
             for (unsigned i = 0; i < 64; ++i) {
@@ -90,6 +111,7 @@ static inline uint32_t nop_jpeg_adler(const uint8_t *p, size_t n) {
             p += 64;
             run -= 64;
         }
+#endif
         while (run--) { a += *p++; b += a; }
         a %= 65521; b %= 65521;
     }

@@ -98,6 +98,38 @@ class NativeLanes(unittest.TestCase):
             with self.assertRaises(ValueError):
                 codec.decode(b"NSB1\x80" + struct.pack("<I", len(bad)) + payload, len(raw))
 
+    @unittest.skipUnless(hasattr(nop_repack._native, "encode_stream_hybrid"),
+                         "native hybrid codec not built")
+    def test_hybrid_segments_share_one_reader_and_worker_independent_layout(self):
+        encode = nop_repack._native.encode_stream_hybrid
+        lines = b"".join(b"group/%06d/entry-%04d\n" % (n, n % 541) for n in range(98000))
+        data = bytearray(b"payload\n" * 180001)
+        data[257:262] = b"ustar"
+        for raw, kind in ((lines, 128), (records() * 2, 13), (bytes(data), 1)):
+            with self.subTest(kind=kind):
+                frame = encode(raw, 1)
+                self.assertEqual(frame[:5], b"NSB1" + bytes([kind]))
+                self.assertGreaterEqual(struct.unpack_from("<I", frame, 5)[0], 1 << 20)
+                for workers in (2, 3, 6):
+                    self.assertEqual(encode(raw, workers), frame)
+                self.assertEqual(codec.decode(frame, len(raw)), raw)
+                for corrupt in (frame[:-1], frame + b"\x00"):
+                    with self.assertRaises(ValueError):
+                        codec.decode(corrupt, len(raw))
+
+    def test_line_scan_unaligned_terminators_and_invalid_suffixes(self):
+        prefix = b"abcdefgh" * 18
+        endings = [prefix + b"v" * n + b"\n" for n in range(16)]
+        raw = (b"".join(endings) + b"\n\n") * 260 + b"last\n"
+        self.roundtrip(raw, 128)
+        for index in range(8):
+            for bad in (b"\x00", b"\n"):
+                suffix = b"\x80" + b"x" * (16 + index) + bad + b"y" * 9
+                payload = nop_repack._native.encode_lane(suffix * 3000)
+                frame = b"NSB1\x80" + struct.pack("<I", len(suffix) * 3000) + payload
+                with self.assertRaises(ValueError):
+                    codec.decode(frame, len(suffix) * 3000)
+
     def test_maximum_compares_prefix_coding_with_the_plain_stream(self):
         raw = b"".join(b"index/name/%06d\r\n" % n for n in range(42000))
         prefix = nop_repack._native.encode_stream(raw)
