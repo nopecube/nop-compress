@@ -182,7 +182,7 @@ struct Scan {
 
 int scan_rows(const uint8_t *p, int size, int *out, int capacity,
               bool &restart_cuts, int &blocks_per_row, Scan &scan,
-              bool header_only = false) {
+              bool header_only = false, bool probe_cuts = false) {
   if (size < 10 || p[0] != 255 || p[1] != 216 ||
       (!header_only && (p[size - 2] != 255 || p[size - 1] != 217)) || capacity < 11)
     return 0;
@@ -260,6 +260,7 @@ int scan_rows(const uint8_t *p, int size, int *out, int capacity,
       scan.blocks = block_count;
       scan.interval = restart_interval;
       if (header_only) return end == size ? 4 : 0;
+      if (probe_cuts && !restart_interval) return 4;
       if (restart_interval) {
         // An eighth restart resets both predictors and marker numbering.
         // At a row boundary the next scan is itself a standalone JPEG.

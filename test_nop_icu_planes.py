@@ -205,6 +205,36 @@ class ResourcePlanes(unittest.TestCase):
 
     @unittest.skipUnless(hasattr(nop_repack._native, "encode_stream_hybrid"),
                          "hybrid native resource codec not built")
+    def test_converter_sections_split_only_in_hybrid(self):
+        data = bytearray(self.raw)
+        start = 5 << 20
+        struct.pack_into("<H", data, start, 32)
+        struct.pack_into("<I", data, start + 32, 100)
+        table = start + 132
+        struct.pack_into("<5I", data, table, 4, 2, 0, 4093, 8192)
+        raw = bytes(data)
+        native = nop_repack._native
+        wire = native.encode_stream_hybrid(raw, 1)
+        self.assertEqual(wire, native.encode_stream_hybrid(raw, 6))
+        self.assertEqual(struct.unpack_from("<4H", wire, 4), (2, 1, 1, 4))
+        words = struct.unpack_from("<8I", wire, 12)
+        cuts = [start] + [(table + k) & ~15 for k in (32 + 2 * 1024, 4093, 8192)]
+        self.assertEqual([word & 0x0fffffff for word in words[-4:]], cuts)
+        self.assertEqual(codec.decode(wire, len(raw)), raw)
+        fast = native.encode_stream_fast(raw, 6)
+        self.assertEqual(struct.unpack_from("<H", fast, 10)[0], 1)
+
+        # Invalid header sizes and state counts disable splitting. Individual
+        # backwards or out-of-bounds maps cannot create an overlapping range.
+        for offset, count in ((start + 32, 1), (table + 4, 1), (table + 12, 3)):
+            buf = bytearray(data)
+            struct.pack_into("<I", buf, offset, 0xffffffff)
+            wire = native.encode_stream_hybrid(bytes(buf), 4)
+            self.assertEqual(struct.unpack_from("<H", wire, 10)[0], count)
+            self.assertEqual(codec.decode(wire, len(buf)), buf)
+
+    @unittest.skipUnless(hasattr(nop_repack._native, "encode_stream_hybrid"),
+                         "hybrid native resource codec not built")
     def test_hybrid_mixed_high_bytes_keep_one_order_across_worker_counts(self):
         # A resource with short UTF-16 page runs interleaved with changes.
         # Make the high-byte plane repeat about two thirds of adjacent pairs.

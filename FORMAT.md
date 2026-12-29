@@ -2,7 +2,9 @@
 
 [Turkish translation](docs/translations/tr/FORMAT.md)
 
-The 1.8.9 development reader adds [parallel JPEG entropy coding](#parallel-jpeg-entropy-coding) for Hybrid. Its `NJD1` frames require the native codec.
+Version 1.8.10 introduces [counted AC symbols](#counted-ac-symbols-in-njd2) for JPEG and [independent TrueType instruction packets](#independent-truetype-instruction-packets). These frames require a 1.8.10 reader with the corresponding codecs. Use `--compatible` when sharing unencrypted archives with earlier readers.
+
+The 1.8.9 reader added [parallel JPEG entropy coding](#parallel-jpeg-entropy-coding) for Hybrid. Its `NJD1` frames require the native codec.
 
 Version 1.8.8 introduced [JPEG byte stuffing](#jpeg-byte-stuffing), two ICU byte layouts in method 14 and a grouped TrueType layout in method 16. Use `--compatible` to disable these extensions and `NJD1` when sharing with older installations. The signature and the digest coverage stay the same.
 
@@ -82,7 +84,7 @@ Methods 14–16 are written in the first and only frame of a file. Each requires
 - **15** — The classic representation is a single Brunsli stream. The decoder reconstructs the JPEG file structure, metadata, and coding details along with its DCT coefficients. The result must equal the length declared in the archive.
   The 1.8.4 reader also decodes four independent JPEG stripes with the `NJS1` signature. Five little-endian `uint32` fields after the signature give the original scan header length in bytes, the position of the SOF height within the header, the original height, the length of the suffix after EOI, and restart marker usage (0 or 1). The next four pairs of `(decoded JPEG length, Brunsli length)` use little-endian `uint32` values. Four Brunsli streams follow the suffix bytes. The decoder checks that headers are identical except for the height field and checks the sum of stripe heights. It restores the height in the first header, concatenates each stripe's scan bytes in order, inserts `FF D7` between them if needed, and writes the original EOI and suffix. Each stripe is subject to a 64 MiB decoder memory estimate limit.
   In 1.8.5, `NJS2` uses the same structure with six length pairs and six stripes. The decoder estimate per stripe cannot exceed one sixth of the total 256 MiB limit. Join points coincide with full-byte and MCU row boundaries. The encoder tries four stripes if the six stripes are too uneven in size. Version 1.8.6 attempts to distribute scan bytes evenly among stripes in both cases. Signatures for each stripe count remain unchanged.
-- **16** — First come the starting offset and length of the original `glyf` table as two `uint32` words. Bit 31 of the offset marks the grouped layout below. Clear it to obtain the offset. Next come two `uint32` values for each of the 14 channels below. The first is the original channel length. The low 30 bits of the second give the stored length. If the top two bits are `00`, raw LZMA2 with a 4 MiB dictionary is used, `10` selects zlib, and `01` selects Brotli (NOP 1.8.3). In 1.8.5, `11` indicates that successive XOR differences are reversed after Brotli decoding. The first byte is unchanged. Each subsequent byte is the XOR of the intermediate byte and the preceding original byte. The encoder may use this for the PUSH byte channel. Both fields of an empty channel are zero. Channel payloads follow the header in the same order. The sum of decoded channel lengths must equal the file length.
+- **16** — First come the starting offset and length of the original `glyf` table as two `uint32` words. Bit 31 marks the grouped layout below. Bit 30 marks independent instruction packets. Clear both flags to obtain the offset. Next come two `uint32` values for each of the 14 channels below. The first is the original channel length. The low 30 bits of the second give the stored length. If the top two bits are `00`, raw LZMA2 with a 4 MiB dictionary is used, `10` selects zlib, and `01` selects Brotli (NOP 1.8.3). In 1.8.5, `11` indicates that successive XOR differences are reversed after Brotli decoding. The first byte is unchanged. Each subsequent byte is the XOR of the intermediate byte and the preceding original byte. The encoder may use this for the PUSH byte channel. Both fields of an empty channel are zero. Channel payloads follow the header in the same order. The sum of decoded channel lengths must equal the file length.
 
 The TrueType channels, in order, are file bytes outside `glyf`, 10-byte glyph headers, contour end indices, instruction lengths, non-simple glyph bodies, original flag sequences, X coordinates, Y coordinates, padding, opcodes, variable PUSH counts, PUSH bytes, high bytes of PUSH words, and low bytes of PUSH words. Headers and end indices are separated into columns by byte position within the record. The `loca` table gives the original glyph boundaries. The decoder consumes the expected bytes from each channel and writes them to their original locations, including gaps.
 
@@ -120,12 +122,43 @@ Two `uint32` rANS states follow the tables. Both start at or above 65,536. The r
 
 With a nonzero DRI, every packet starts on a restart boundary. At each internal restart, pad to a byte boundary with one bits and write the original `FF D0` through `FF D7` sequence cyclically, counting from the first MCU of the image. Continue the probability model within the packet. Without DRI, internal packet boundaries must already be byte-aligned. Pad the final scan byte with one bits when needed. At each packet end both states must equal 65,536, the packet must be exhausted and the reconstructed byte count must match. The writer falls back when these conditions cannot reproduce the input exactly.
 
+#### Counted AC symbols in NJD2
+
+NOP 1.8.10 adds `NJD2`. It keeps the 84-byte JPEG frame header, the six independent packets and the size limits described above. The first word of each triple now counts individual MCUs. Each count is positive, and their sum must equal the number of MCU rows times the number of MCU columns. Packet starts must align with restart intervals when DRI is nonzero. Otherwise an internal packet may end anywhere between two MCUs on a byte boundary. The reader still accepts `NJD1` with its original row counts and probability tables.
+
+For scans without restart markers the writer tries a short local scan near each proposed cut. It then parses all six slices strictly from the first bit, checking symbol widths, run lengths, stuffing, padding, exact packet lengths and the total MCU count. If a candidate fails, it can retry with a full row scan or fall back to ordinary blocks. A reader never needs to guess packet boundaries.
+
+**Compact probability tables**
+
+Each packet begins with 102 tables in context order. The one-byte count of symbols is followed by that many entries. At the start of each table set `next=0`. Read one byte per entry. Its upper nibble is a gap. A value of 15 means a separate byte follows containing the full gap, at least 15. Compute `symbol=next+gap` and advance `next=symbol+1`. Reject symbols above 255 and symbols outside the alphabet of the table. Add one to the lower nibble to obtain the frequency. If the lower nibble is 15, read a little-endian `uint16` after any gap byte for the full frequency, at least 16. Nonempty tables total 2,048 slots in increasing symbol order. Empty tables must remain unused.
+
+**Contexts and coefficient order**
+
+As in `NJD1`, let `ch` be 0 for the first SOF0 component and 1 otherwise. Track the previous block's AC token count `a` separately for each component, starting at zero in each packet. Brackets denote a Boolean value of 0 or 1.
+
+1. Read the DC category `d` in the range 0–11 using context `3*ch + [a>0] + [a>5]`. Emit its original DC Huffman code and amplitude.
+2. Let `bin` count thresholds in `0, 2, 5, 10, 20` strictly below `a`. Use context `6 + 12*ch + 2*bin + [d>3]` to read the number of AC tokens, from 0 to 63. This count has no amplitude bits and emits no Huffman code. Save it as the new `a` for this component.
+3. Set `j=1`. While tokens remain, let `band` count thresholds in `1, 3, 6, 10, 21` strictly below `j`. Let `remaining` count thresholds in `2, 4, 8, 16, 32` less than or equal to the number of tokens still to read, including this one. Read an AC symbol from context `30 + 36*ch + 6*band + remaining`. The low nibble must be 1–10, except for `F0`, which represents sixteen zeros. Emit its Huffman code and amplitude, then advance `j` by `1+(symbol>>4)`. Reject a token starting at or beyond position 64 or advancing past 64.
+4. When `j<64`, emit the original end-of-block Huffman code. At `j=64`, the block is already complete. The count includes zero runs and excludes the end-of-block marker.
+
+**Entropy states**
+
+Read two little-endian `uint64` values, each at least `2^24` and less than `2^56`. The rest of the packet consists of little-endian `uint32` words. Alternate states on every event starting with state zero, including the AC count. For each state `x`, obtain the symbol from slot `x & 2047`. Given its interval start `s` and frequency `f`, compute `x=(x>>11)*f+(x & 2047)-s`. Extract the low `w` bits as the original amplitude and shift `x` right by `w`. Here `w` is zero for a count and `symbol & 15` for a coefficient. Only then, if `x<2^24`, consume one word and set `x=(x<<32)|word`. Reject missing words. After the last event both states must equal `2^24` and all packet bytes must have been consumed.
+
+The original DHT codes, restart markers, byte stuffing and final padding follow the same rules as in `NJD1`. Reconstructed slices must exactly match their declared lengths. The outer archive digest covers all reconstructed bytes.
+
 ### Grouped TrueType channels
 
 A set bit 31 in the method 16 offset requires reader 1.8.8 and an original file of at least 1 MiB. The transforms below run before channel compression. Reverse them after decompression and any XOR reconstruction. Channels are numbered from zero. Each retains its length.
 
 - Treat channel 0 as four-byte rows, channel 2 as single bytes after the usual separation of contour indices, and channel 3 as two-byte rows. Channel 3 must have even length. For each column of complete rows, store differences from the previous row modulo 256 with an initial previous byte of zero. Concatenate columns from left to right. Append any incomplete final row unchanged.
 - In each coordinate channel (6 for X and 7 for Y), write every short magnitude and the low byte of each two-byte coordinate in point order, then the high bytes of the two-byte coordinates in reverse point order. The original flags in channel 5 supply the widths. Bit 3 adds the following byte to the run length of one. If the short bit (1 for X, 2 for Y) is set, take one byte from the front. Otherwise a set same-coordinate bit (4 for X, 5 for Y) consumes no bytes. For a two-byte coordinate, take the high byte from the back and the low byte from the front. Reject truncated runs and require both cursors to meet exactly.
+
+#### Independent TrueType instruction packets
+
+With bit 30 and bit 31 both set in the method 16 glyph offset, the 1.8.10 reader splits zero-based channels 9 (opcodes) and 11 (PUSH bytes) into six independent Brotli streams each. Bit 30 is invalid without bit 31. Each of these two channels must have at least 2 MiB of uncompressed data. Channel 9 uses method bits `01`. Channel 11 permits `01` or `11`.
+
+The channel's stored length includes five little-endian `uint32` lengths followed by six payloads. The sixth length is the remaining byte count after the header and the first five payloads. Every length must be positive and within the channel. For uncompressed channel length `n`, piece `i` covers the half-open range from `floor(n*i/6)` to `floor(n*(i+1)/6)`, for `i=0..5`. Decode each stream to exactly that size. For method `11`, reverse the XOR predictor independently within each piece, retaining its first byte unchanged. Join pieces in channel order before reconstructing glyphs. All other channels keep their existing layout.
 
 ## Small-file group
 
@@ -176,8 +209,8 @@ Each record contains a `uint8` method, a `uint32` payload length, and a payload 
 | 11 | Text block separating decimal digits and hexadecimal fields (NOP 1.5) |
 | 13 | File-wide XOR rules (1.7) or NPQ1 numeric records (1.8.7) |
 | 14 | Independent LZMA2 file, transformed Brotli stream, or parallel resource tables and binary slices (NOP 1.8.7) |
-| 15 | JPEG repacked with Brunsli (NOP 1.8) or `NJD1` (1.8.9) |
-| 16 | TrueType channels (NOP 1.8), optionally grouped (1.8.8) |
+| 15 | JPEG repacked with Brunsli (NOP 1.8), `NJD1` (1.8.9) or `NJD2` (1.8.10) |
+| 16 | TrueType channels (NOP 1.8), optionally grouped (1.8.8) with split instruction streams (1.8.10) |
 | 17 | JPEG byte stuffing with an exception table (NOP 1.8.8) |
 | 252 | Conversion between binary data and Base64 text with new bytes (NOP 1.2) |
 | 253 | Shared segments from previous blocks and new bytes (NOP 1.2) |

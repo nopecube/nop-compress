@@ -15,6 +15,9 @@ import zlib
 _LIMIT = 64 << 20
 _GROUPED = 1 << 31  # Stored in the glyph offset, outside its size range.
 _GROUPED_MIN = 1 << 20
+_PACKETS = 1 << 30
+_PACKET_MIN = 2 << 20
+_PACKET_HEADER = struct.Struct("<5I")
 _LANES = 14
 _HEADER = struct.Struct("<II" + "II" * _LANES)
 _TABLE = struct.Struct(">4sIII")
@@ -412,6 +415,10 @@ def decode(payload, size):
                 return result
     g, gs, *lengths = _HEADER.unpack_from(payload)
     grouped = bool(g & _GROUPED)
+    packets = bool(g & _PACKETS)
+    if packets:
+        _bounds(grouped)
+        g &= ~_PACKETS
     if grouped:
         g &= ~_GROUPED
         _bounds(size >= _GROUPED_MIN and lengths[6] % 2 == 0)
@@ -420,19 +427,35 @@ def decode(payload, size):
             sum(n & _SIZE_MASK for n in lengths[1::2]) == len(payload)-_HEADER.size)
     p = _HEADER.size
     fields = []
+    packet_starts = []
     view = memoryview(payload)
-    for raw_size, field in zip(lengths[::2], lengths[1::2]):
+    for lane, (raw_size, field) in enumerate(zip(lengths[::2], lengths[1::2])):
         stored = field & _SIZE_MASK
         method = field & ~_SIZE_MASK
         _bounds(method in (0, _DEFLATE, _BROTLI, _BROTLI_XOR))
         _bounds((raw_size > 0 and stored > 0) or (not raw_size and not field))
-        fields.append((raw_size, method, view[p:p+stored]))
+        if packets and lane in (9, _HINT_VALUES_LANE):
+            _bounds(raw_size >= _PACKET_MIN and stored > _PACKET_HEADER.size)
+            _bounds(method == _BROTLI or (lane == _HINT_VALUES_LANE and method == _BROTLI_XOR))
+            packet_sizes = _PACKET_HEADER.unpack_from(view, p)
+            start = p + _PACKET_HEADER.size
+            packet_starts.append(len(fields))
+            # Each piece is a standalone stream with its own XOR predictor.
+            for j, n in enumerate((*packet_sizes, p + stored - start - sum(packet_sizes))):
+                _bounds(0 < n <= p + stored - start)
+                size_j = raw_size * (j + 1) // 6 - raw_size * j // 6
+                fields.append((size_j, method, view[start:start+n]))
+                start += n
+        else:
+            fields.append((raw_size, method, view[p:p+stored]))
         p += stored
     if size >= 4 << 20:
         with ThreadPoolExecutor(max_workers=4) as pool:
             lanes = list(pool.map(_decode_lane, fields))
     else:
         lanes = list(map(_decode_lane, fields))
+    for start in reversed(packet_starts):
+        lanes[start:start+6] = [b"".join(lanes[start:start+6])]
     if grouped:
         lanes[0] = _restore_columns(lanes[0], 4)
         lanes[2] = _restore_columns(lanes[2], 1)

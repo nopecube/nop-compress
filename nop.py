@@ -209,7 +209,7 @@ def _show_stats(result):
     methods = {0: text("raw"), 1: "DEFLATE", 2: "bzip2", 3: "XZ", 4: text("numeric"),
                5: text("numeric") + " + DEFLATE", 6: text("motif"), 7: text("table"), 8: text("delta"),
                9: text("records"), 10: text("embedded"), 11: text("json"), 12: text("grouped"), 13: "XOR grammar",
-               14: "NOP Stream", 15: "JPEG (Brunsli / NJD1)", 16: "TrueType", 17: "JPEG NJE1",
+               14: "NOP Stream", 15: "JPEG (Brunsli / NJD1 / NJD2)", 16: "TrueType", 17: "JPEG NJE1",
                252: text("match"),
                253: text("chunks"), 254: text("difference"), 255: text("copy")}
     print(text("blocks"))

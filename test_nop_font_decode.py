@@ -166,6 +166,37 @@ class NativeFontSplit(unittest.TestCase):
         with patch.object(nop_repack._native, "decode_font", return_value=None):
             self.assertEqual(nop_font.decode(frame, len(raw)), raw)
 
+    @unittest.skipUnless(hasattr(nop_repack._native, "encode_font_hybrid"), "requires Hybrid encoder")
+    def test_independent_hint_packets_restart_xor_and_validate_sizes(self):
+        # The two hint lanes each have 8193 * 257 raw bytes. The cuts
+        # cross glyphs and fall on different values of the XOR predictor.
+        hints = b"".join(bytes((0xb0, i % 251)) for i in range(8193))
+        head = struct.pack(">hhhhhHH", 1, 0, 0, 0, 0, 1, len(hints))
+        raw = bytes(self._repeated_glyph(head + hints + b"\x39\x01", 257))
+        native = nop_repack._native
+        frame = native.encode_font_hybrid(raw, 6)
+        self.assertEqual(frame, native.encode_font_hybrid(raw, 1))
+        words = struct.unpack_from("<30I", frame)
+        self.assertEqual(words[0] >> 30, 3)
+        self.assertEqual(words[25] >> 30, 3)
+        self.assertEqual(native.decode_font(frame, len(raw)), raw)
+        with patch.object(native, "decode_font", return_value=None):
+            self.assertEqual(nop_font.decode(frame, len(raw)), raw)
+
+        def reject(offset, word):
+            damaged = frame[:offset] + struct.pack("<I", word) + frame[offset+4:]
+            self.assertIsNone(native.decode_font(damaged, len(raw)))
+            with self.assertRaises(ValueError):
+                nop_font.decode(damaged, len(raw))
+
+        reject(0, words[0] & ~(1 << 31))
+        reject(21 * 4, words[21] | (2 << 30))  # XOR is not an opcode method.
+        for lane in (9, 11):
+            pos = 120 + sum(n & 0x3fffffff for n in words[3:3+2*lane:2])
+            reject(pos, 0)
+            reject(pos + 16, 0xffffffff)
+            reject(pos, struct.unpack_from("<I", frame, pos)[0] + 1)
+
     def test_hint_compaction_keeps_operands_out_of_opcode_stream(self):
         # A byte matching a PUSH within a literal must never start a new
         # instruction. Exercise every opcode, both count extremes and the

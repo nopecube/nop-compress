@@ -233,8 +233,18 @@ bool transform(unsigned idx, const uint8_t* src, uint8_t* dst, size_t len,
 
 // Each call uses at most six codec instances, standard Brotli windows only.
 // Schedule long lanes first and let the last workers drain the smaller jobs.
+
+// Bit 30 of a grouped offset enables six standalone streams per hint
+// lane (9 and 11). Each stores the first five compressed sizes. Its
+// final stream consumes the rest. Divide raw bytes at floor(n*j/6).
+constexpr uint32_t kPackets = UINT32_C(1) << 30;
+constexpr unsigned kSections = 6;
+constexpr size_t kPacketMin = 2u << 20;
+constexpr unsigned kSectionHeader = (kSections - 1) * 4;
+
 struct Jobs {
-  std::array<Lane*, kLanes> lanes;
+  std::array<Lane, kLanes + 2 * (kSections - 1)> lanes;
+  unsigned count = 0;
   std::atomic<unsigned> next{0};
   std::atomic<bool> ok{true};
 };
@@ -249,6 +259,7 @@ struct EncodePart {
   unsigned lane;
   size_t offset, length, stored;
   int quality, window;
+  bool independent;
   std::unique_ptr<uint8_t[]> packed;
 
   size_t cost() const {
@@ -260,11 +271,12 @@ struct EncodePart {
 
 // Flags may occupy two pieces. Opcode searches are more expensive than
 // plain coordinates, so give them up to six independently scheduled jobs.
-constexpr unsigned kOpcodeParts = 6;
-constexpr unsigned kMaxParts = kLanes + 1 + (kOpcodeParts - 1);
+constexpr unsigned kOpcodeParts = kSections;
+constexpr unsigned kMaxParts = kLanes + 1 + (kOpcodeParts - 1) + (kSections - 1);
 
 struct EncodeJobs {
   bool grouped = false;
+  bool xor_packets = false;
   std::array<Bytes, kLanes> raw;
   std::array<EncodePart, kMaxParts> parts;
   std::array<EncodePart*, kMaxParts> order;
@@ -276,7 +288,7 @@ struct EncodeJobs {
 bool encode_part(EncodePart& part, const Bytes& lane) {
   const uint8_t* input = lane.data() + part.offset;
   uint8_t* output = part.packed.get();
-  if (part.length == lane.size()) {
+  if (part.independent || part.length == lane.size()) {
     const size_t capacity = part.stored;
     // The compact table lane retains its original font layout. Other
     // lanes have already been transformed into independent byte streams.
@@ -303,6 +315,21 @@ bool encode_part(EncodePart& part, const Bytes& lane) {
   return ok && part.stored;
 }
 
+// Compute in reverse so each byte still sees the original predecessor.
+// Start every independently decoded piece with a literal.
+void xor_differences(uint8_t* bytes, size_t i) {
+  if (!i) return;
+  while (i > 8) {
+    i -= 8;
+    uint64_t current, previous;
+    std::memcpy(&current, bytes + i, 8);
+    std::memcpy(&previous, bytes + i - 1, 8);
+    current ^= previous;
+    std::memcpy(bytes + i, &current, 8);
+  }
+  while (--i) bytes[i] ^= bytes[i - 1];
+}
+
 void encode_worker(void* ctx, size_t) try {
   auto& jobs = *static_cast<EncodeJobs*>(ctx);
   while (jobs.ok.load(std::memory_order_relaxed)) {
@@ -322,6 +349,8 @@ void encode_worker(void* ctx, size_t) try {
       }
       lane.swap(temp);
     }
+    if (jobs.xor_packets && idx == 11)
+      xor_differences(jobs.raw[idx].data() + part.offset, part.length);
     if (!encode_part(part, jobs.raw[part.lane])) {
       jobs.ok.store(false, std::memory_order_relaxed);
       return;
@@ -335,8 +364,8 @@ void worker(void* ctx, size_t) {
   auto& jobs = *static_cast<Jobs*>(ctx);
   while (jobs.ok.load(std::memory_order_relaxed)) {
     unsigned n = jobs.next.fetch_add(1, std::memory_order_relaxed);
-    if (n >= kLanes) return;
-    if (!decode(*jobs.lanes[n])) jobs.ok.store(false, std::memory_order_relaxed);
+    if (n >= jobs.count) return;
+    if (!decode(jobs.lanes[n])) jobs.ok.store(false, std::memory_order_relaxed);
   }
 }
 
@@ -907,6 +936,8 @@ static size_t encode_font(const uint8_t* data, size_t size, uint8_t* dst,
   // Sample across the lane: early glyphs can have very different operands
   // from the rest. Prefer XOR only for a more concentrated distribution.
   auto& values = jobs.raw[11];
+  const bool packets = grouped && values.size() >= kPacketMin &&
+                       jobs.raw[9].size() >= kPacketMin;
   bool use_xor = false;
   if (values.size() >= 4096) {
     uint64_t plain[256] = {}, delta[256] = {};
@@ -921,25 +952,15 @@ static size_t encode_font(const uint8_t* data, size_t size, uint8_t* dst,
       b += delta[i] * delta[i];
     }
     use_xor = b > a + a / 32;
-    if (use_xor) {
-      size_t i = values.size();
-      while (i > 8) {
-        i -= 8;
-        uint64_t current, previous;
-        std::memcpy(&current, values.data() + i, 8);
-        std::memcpy(&previous, values.data() + i - 1, 8);
-        current ^= previous;
-        std::memcpy(values.data() + i, &current, 8);
-      }
-      while (--i) values[i] ^= values[i - 1];
-    }
+    jobs.xor_packets = use_xor && packets;
+    if (use_xor && !packets) xor_differences(values.data(), values.size());
   }
   size_t raw = 0;
   for (unsigned i = 0; i < kLanes; ++i) {
     const size_t n = jobs.raw[i].size();
     raw += n;
     if (!n) continue;
-    // Preserve the fast profile on high-entropy coordinates and operands.
+    // Use fast searches by default on coordinates and operands.
     // Hybrid uses stronger searches on flags, opcodes and compact tables.
     int quality = i == 9 ? 0 : (i == 0 || i == 2 || i == 4) ? 2 : 1;
     int window = (i == 0 || i == 1 || i == 13) ? 16 : 20;
@@ -966,10 +987,20 @@ static size_t encode_font(const uint8_t* data, size_t size, uint8_t* dst,
       if (i == 0) window = grouped ? 20 : 15;
       if (i == 5 || i == 6 || i == 7 || (grouped && i == 11)) window = 21;
     }
+    const bool independent = packets && (i == 9 || i == 11);
+    if (packets && (i == 6 || i == 7)) quality = 2;
+    if (independent) {
+      parts = kSections;
+      if (i == 11) {
+        window = 20;
+        quality = 2;
+      }
+    }
     for (unsigned j = 0; j < parts; ++j) {
       auto& part = jobs.parts[jobs.count];
       jobs.order[jobs.count++] = &part;
       part.lane = i;
+      part.independent = independent;
       part.offset = n * j / parts;
       part.length = n * (j + 1) / parts - part.offset;
       part.quality = quality;
@@ -989,12 +1020,18 @@ static size_t encode_font(const uint8_t* data, size_t size, uint8_t* dst,
     encode_worker(&jobs, 0);
   }
   if (!jobs.ok.load(std::memory_order_relaxed)) return 0;
-  store32(dst, start | (grouped ? kGrouped : 0));
+  store32(dst, start | (grouped ? kGrouped : 0) | (packets ? kPackets : 0));
   store32(dst + 4, length);
   size_t pos = kHeader;
   unsigned next = 0;
   for (unsigned i = 0; i < kLanes; ++i) {
     const size_t begin = pos;
+    if (packets && (i == 9 || i == 11)) {
+      if (kSectionHeader >= size - pos) return 0;
+      for (unsigned j = 0; j + 1 < kSections; ++j)
+        store32(dst + pos + 4 * j, jobs.parts[next + j].stored);
+      pos += kSectionHeader;
+    }
     while (next < jobs.count && jobs.parts[next].lane == i) {
       const auto& part = jobs.parts[next++];
       if (part.stored >= size - pos) return 0;
@@ -1025,7 +1062,9 @@ extern "C" size_t nop_font_hybrid(const uint8_t* data, size_t size, uint8_t* dst
 extern "C" int nop_font_decode(const uint8_t* data, size_t stored, uint8_t* dst, size_t expected) {
   if (!data || !dst || stored < kHeader || stored > expected || expected > kLimit) return 0;
   const bool grouped = le32(data) & kGrouped;
-  size_t start = le32(data) & ~kGrouped, length = le32(data + 4);
+  const bool packets = le32(data) & kPackets;
+  if (packets && !grouped) return 0;
+  size_t start = le32(data) & ~(kGrouped | kPackets), length = le32(data + 4);
   if (!length || length > expected || start > expected - length || le32(data + 8) != expected - length)
     return 0;
 
@@ -1040,7 +1079,22 @@ extern "C" int nop_font_decode(const uint8_t* data, size_t stored, uint8_t* dst,
     size_t n = word & 0x3fffffff;
     if (size > expected - raw || n > stored - pos || (size ? !n : word != 0)) return 0;
     fields[i] = {data + pos, buffer.get() + raw, n, size, word >> 30};
-    jobs.lanes[i] = &fields[i];
+    if (packets && (i == 9 || i == 11)) {
+      const unsigned method = word >> 30;
+      if (size < kPacketMin || n <= kSectionHeader ||
+          (method != 1 && !(i == 11 && method == 3))) return 0;
+      size_t used = kSectionHeader;
+      for (unsigned j = 0; j < kSections; ++j) {
+        const size_t part = j + 1 == kSections ? n - used : le32(data + pos + 4 * j);
+        if (!part || part > n - used) return 0;
+        const size_t from = size * j / kSections, to = size * (j + 1) / kSections;
+        jobs.lanes[jobs.count++] = {data + pos + used, fields[i].data + from,
+                                    part, to - from, method};
+        used += part;
+      }
+    } else {
+      jobs.lanes[jobs.count++] = fields[i];
+    }
     raw += size;
     pos += n;
     if (i >= 9) hint_size += size;
@@ -1048,8 +1102,8 @@ extern "C" int nop_font_decode(const uint8_t* data, size_t stored, uint8_t* dst,
   if (raw != expected || pos != stored) return 0;
   if (grouped && (expected < (1u << 20) || fields[3].size % 2)) return 0;
   if (expected >= 4u << 20) {
-    std::sort(jobs.lanes.begin(), jobs.lanes.end(),
-              [](const Lane* a, const Lane* b) { return a->stored > b->stored; });
+    std::sort(jobs.lanes.begin(), jobs.lanes.begin() + jobs.count,
+              [](const Lane& a, const Lane& b) { return a.stored > b.stored; });
     dispatch_apply_f(6, DISPATCH_APPLY_AUTO, &jobs, worker);
   } else {
     worker(&jobs, 0);

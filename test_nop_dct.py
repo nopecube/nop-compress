@@ -46,7 +46,7 @@ class ParallelDCT(unittest.TestCase):
         for data in (mixed_coefficients_jpeg(), restart_image()):
             native = nop_repack._native
             encoded = native.encode_dct(data, len(data), 1)
-            self.assertEqual(encoded[:4], b"NJD1")
+            self.assertEqual(encoded[:4], b"NJD2")
             self.assertLess(len(encoded), len(data))
             for workers in (2, 4, 6):
                 self.assertEqual(native.encode_dct(data, len(encoded), workers), encoded)
@@ -71,10 +71,14 @@ class ParallelDCT(unittest.TestCase):
         head, tail = struct.unpack_from("<II", frame, 4)
         start = 84 + head + tail
         pos = start
-        for _ in range(42):
-            pos += 1 + 3 * frame[pos]
+        for _ in range(102):
+            symbols = frame[pos]
+            pos += 1
+            for _ in range(symbols):
+                tag = frame[pos]
+                pos += 1 + (tag >> 4 == 15) + 2 * ((tag & 15) == 15)
         for offset, count in ((4, 4), (12, 4), (16, 4), (20, 4), (84, 2),
-                              (start + 2, 2), (pos, 4), (pos + 4, 4)):
+                              (start, 1), (pos, 8), (pos + 8, 8)):
             bad = frame[:offset] + bytes(count) + frame[offset + count:]
             with self.subTest(offset=offset), self.assertRaises(ValueError):
                 nop_repack.decode(bad, size)
@@ -87,6 +91,56 @@ class ParallelDCT(unittest.TestCase):
         with self.assertRaises(ValueError):
             nop_repack._native.decode(frame, size, size + (12 << 20) - 1)
 
+    def test_njd1_read_only_compatibility(self):
+        # A deterministic old-style packet for all-zero coefficients. Each
+        # block uses a 16-bit DC zero and a 16-bit end-of-block Huffman code.
+        def marker(tag, data):
+            return bytes((255, tag)) + struct.pack(">H", len(data) + 2) + data
+
+        table = bytes(15) + bytes([1, 0])
+        components = bytes.fromhex("01 11 00 02 11 00 03 11 00")
+        frame = struct.pack(">BHHB", 8, 1536, 4096, 3) + components
+        header = (b"\xff\xd8" + marker(219, bytes(1) + bytes([1]) * 64) +
+                  marker(192, frame) + marker(196, bytes(1) + table + bytes([16]) + table) +
+                  marker(218, bytes.fromhex("03 01 00 02 00 03 00 00 3f 00")))
+        packet = b"".join(b"\1\0\0\x08" if c in (0, 3, 6, 24) else b"\0"
+                          for c in range(42)) + struct.pack("<II", 65536, 65536)
+        rows = 32
+        span = rows * 512 * 3 * 4
+        encoded = (b"NJD1" + struct.pack("<II", len(header), 0) +
+                   struct.pack("<III", rows, span, len(packet)) * 6 + header + packet * 6)
+        expected = header + bytes(span * 6) + b"\xff\xd9"
+        self.assertEqual(nop_repack.decode(encoded, len(expected)), expected)
+
+    def test_count_fields_and_restart_alignment(self):
+        raw = restart_image()
+        frame = nop_repack._native.encode_dct(raw, len(raw), 6)
+        units = [struct.unpack_from("<I", frame, 12 + i * 12)[0] for i in range(6)]
+        self.assertEqual(sum(units), 192 * 256)
+        self.assertTrue(all(n % 256 == 0 for n in units))
+        # Keep the total unchanged but move a boundary away from its restart.
+        bad = bytearray(frame)
+        struct.pack_into("<I", bad, 12, units[0] + 1)
+        struct.pack_into("<I", bad, 24, units[1] - 1)
+        with self.assertRaises(ValueError):
+            nop_repack.decode(bytes(bad), len(raw))
+        h, t = struct.unpack_from("<II", frame, 4)
+        start = 84 + h + t
+        for tag in (b"\x01\xf0\x01", b"\x01\x0f\x00\x00",
+                    b"\x01\xcf\x00\x08", b"\x01\x0f\x01\x08"):
+            damaged = frame[:start] + tag + frame[start+len(tag):]
+            with self.assertRaises(ValueError):
+                nop_repack.decode(damaged, len(raw))
+
+    def test_compensating_counts_must_match_entropy_packet_boundaries(self):
+        raw = mixed_coefficients_jpeg()
+        frame = bytearray(nop_repack._native.encode_dct(raw, len(raw), 3))
+        for off, delta in ((12, 1), (24, -1)):
+            units, = struct.unpack_from("<I", frame, off)
+            struct.pack_into("<I", frame, off, units + delta)
+        with self.assertRaises(ValueError):
+            nop_repack.decode(bytes(frame), len(raw))
+
     def test_hybrid_archive_and_compatibility(self):
         with tempfile.TemporaryDirectory() as tmp:
             src = Path(tmp) / "photo.jpg"
@@ -96,7 +150,7 @@ class ParallelDCT(unittest.TestCase):
                 nop_archive.pack(src, archive, "hybrid", workers=3, compatible=compatible)
                 stats = nop_archive.verify(archive, stats=True)
                 self.assertEqual(15 in stats["blocks"], not compatible)
-                self.assertEqual(b"NJD1" in archive.read_bytes(), not compatible)
+                self.assertEqual(b"NJD2" in archive.read_bytes(), not compatible)
                 out = Path(tmp) / f"restored-{compatible}"
                 nop_archive.unpack(archive, out)
                 self.assertEqual(out.read_bytes(), src.read_bytes())

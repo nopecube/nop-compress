@@ -12,6 +12,9 @@
 #include <memory>
 #include <string_view>
 #include <thread>
+#if defined(__APPLE__)
+#include <dispatch/dispatch.h>
+#endif
 #include <utility>
 #include <vector>
 
@@ -89,7 +92,50 @@ uint8_t dominant_page(const uint8_t *data, size_t length) {
     return page;
 }
 
-bool classify(const uint8_t *src, size_t size, std::vector<Region> &rows, Counts &counts, bool fast) {
+// Keep MBCS state tables and both directions of character maps near
+// their peers. The section offsets are only ordering hints. NSI2 still
+// records aligned byte ranges and needs no converter parser on restore.
+void group_converters(const uint8_t *src, std::vector<Region> &rows, Counts &counts) {
+    const size_t original = rows.size();
+    for (size_t i = 1; i < original && rows.size() + 3 <= kRecords; ++i) {
+        if (rows[i].group != 3 || rows[i].length < 160) continue;
+        const Region row = rows[i];  // Growing the permutation can move its storage.
+        const uint8_t *p = src + row.start;
+        size_t header = u16(p);
+        if (header < 16 || header > row.length - 32 || p[8]) continue;
+        size_t info = u32(p + header);
+        if (info < 16 || info > row.length - header - 32) continue;
+        const size_t base = header + info;
+        const uint8_t *table = p + base;
+        if (table[0] != 4) continue;  // Only v4 has a fixed 32-byte header.
+        const size_t states = u32(table + 4);
+        if (states > (row.length - base) / 1024) continue;
+        const size_t cuts[] = {
+            32 + states * 1024,
+            u32(table + 12), u32(table + 16)
+        };
+        size_t start = 0;
+        for (size_t j = 0; j < 3; ++j) {
+            if (!cuts[j] || cuts[j] >= row.length - base) continue;
+            size_t end = (base + cuts[j]) & ~size_t(15);
+            if (end <= start) continue;
+            Region part = row;
+            part.start += start;
+            part.length = end - start;
+            part.section = uint8_t(j);
+            rows.push_back(part);
+            ++counts[3];
+            start = end;
+        }
+        if (!start) continue;
+        rows[i].start += start;
+        rows[i].length -= start;
+        rows[i].section = 3;
+    }
+}
+
+bool classify(const uint8_t *src, size_t size, std::vector<Region> &rows, Counts &counts,
+              bool fast, bool hybrid) {
     if (src[2] != 0xda || src[3] != 0x27 || src[8] || memcmp(src + 12, "CmnD", 4)) return false;
     size_t base = u16(src);
     if (base < 16 || base > size - 4) return false;
@@ -147,6 +193,7 @@ bool classify(const uint8_t *src, size_t size, std::vector<Region> &rows, Counts
     // Require actual resource data, not just a CmnD signature.
     if (counts[0] == rows.size()) return false;
     group_sections(src, rows, counts);
+    if (hybrid) group_converters(src, rows, counts);
     if (fast) {
         for (auto &row : rows) {
             if (row.group == 1 && row.section == 1)
@@ -440,6 +487,13 @@ bool parallel(std::vector<Job> &chunks, unsigned workers, Fn run) {
         } catch (...) { ok.store(false); }
     };
     size_t limit = std::min<size_t>({workers, 8, chunks.size()});
+#if defined(__APPLE__)
+    // Reuse the system pool between the plane permutation and entropy jobs.
+    using Work = decltype(work);
+    dispatch_apply_f(limit, DISPATCH_APPLY_AUTO, &work, [](void *ctx, size_t) {
+        (*static_cast<Work *>(ctx))();
+    });
+#else
     std::vector<std::thread> threads;
     threads.reserve(limit);
     try {
@@ -447,6 +501,7 @@ bool parallel(std::vector<Job> &chunks, unsigned workers, Fn run) {
     } catch (...) { /* The caller and any available threads finish the queue. */ }
     work();
     for (auto &thread : threads) thread.join();
+#endif
     return ok.load();
 }
 
@@ -475,7 +530,7 @@ static size_t encode_planes(const uint8_t *src, size_t size, uint8_t *dst, unsig
     try {
         Counts counts{};
         std::vector<Region> rows;
-        if (!classify(src, size, rows, counts, fast)) return 0;
+        if (!classify(src, size, rows, counts, fast, effort == Effort::Hybrid)) return 0;
         std::vector<Chunk> chunks;
         std::unique_ptr<uint8_t[]> planes(new uint8_t[size]);
         size_t dictionary_bytes = 0;
