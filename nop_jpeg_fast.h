@@ -166,13 +166,17 @@ static inline size_t nop_jpeg_prefix(const uint8_t *data, size_t size, uint8_t *
 #endif
 
 /* 'out' is a distinct n-byte buffer. Return zero to keep the raw frame. */
-static inline size_t nop_jpeg_fast_deflate(const uint8_t *data, size_t n, uint8_t *out) {
+static inline size_t nop_jpeg_deflate_runs(const uint8_t *data, size_t n, uint8_t *out,
+                                            size_t markers) {
     if (!data || !out || n < 256 || n > (1u << 20)) return 0;
     size_t pos = 0, used = 2, probe = 32;
     int header = 0;
     out[0] = 0x78; out[1] = 1;
 #if defined(__APPLE__)
     size_t prefix = nop_jpeg_skew(data, n);
+    /* A scan with frequent restart markers may have compactible tables and
+     * a skewed first scan even when the full-block sample is inconclusive. */
+    if (markers >= 32 && n >= 65536) prefix = 65536;
     if (prefix) {
         size_t stored = nop_jpeg_prefix(data, prefix, out + used);
         if (stored) {
@@ -229,5 +233,77 @@ static inline size_t nop_jpeg_fast_deflate(const uint8_t *data, size_t n, uint8_
     uint32_t ad = nop_jpeg_adler(data, n);
     for (int k = 24; k >= 0; k -= 8) out[used++] = (uint8_t)(ad >> k);
     return used;
+}
+
+static inline size_t nop_jpeg_fast_deflate(const uint8_t *data, size_t n, uint8_t *out) {
+    return nop_jpeg_deflate_runs(data, n, out, 0);
+}
+
+static inline void nop_jpeg_put32(uint8_t *dst, size_t value) {
+    for (unsigned i = 0; i < 4; ++i) dst[i] = (uint8_t)(value >> (8 * i));
+}
+
+/* Copy the bytes before the next FF. When the buffers overlap, dst must
+ * precede src. Load each full vector group before storing any of it. */
+static inline size_t nop_jpeg_copy_span(uint8_t *dst, const uint8_t *src, size_t n) {
+    size_t i = 0;
+#if defined(__aarch64__) && defined(__ARM_NEON)
+    while (n - i >= 64) {
+        uint8x16x4_t group = vld1q_u8_x4(src + i);
+        uint8x16_t lo = vmaxq_u8(group.val[0], group.val[1]);
+        uint8x16_t hi = vmaxq_u8(group.val[2], group.val[3]);
+        if (vmaxvq_u8(vmaxq_u8(lo, hi)) == 255) break;
+        vst1q_u8_x4(dst + i, group);
+        i += 64;
+    }
+#endif
+    if (i < n) {
+        const uint8_t *ff = (const uint8_t *)memchr(src + i, 255, n - i);
+        size_t end = ff ? (size_t)(ff - src) : n;
+        memmove(dst + i, src + i, end - i);
+        i = end;
+    }
+    return i;
+}
+
+/* NJE1 operates on independent blocks. Omit a zero after FF, and record the
+ * compacted offsets of exceptions (markers, metadata and a trailing FF).
+ * The model never needs to interpret a JPEG scan or even trust its header.
+ * A common run can now span stuffing, e.g. if its period changes on the wire.
+ * out is n bytes, disjoint from data. Zero selects the old block encoder. */
+static inline size_t nop_jpeg_escape_pack(const uint8_t *data, size_t n, uint8_t *out) {
+    if (!data || !out || n < 4096 || n > (1u << 20)) return 0;
+    uint8_t *plain = (uint8_t *)malloc(n);
+    if (!plain) return 0;
+    size_t src = 0, used = 0, count = 0, result = 0;
+    while (src < n) {
+        size_t span = nop_jpeg_copy_span(plain + used, data + src, n - src);
+        used += span;
+        src += span;
+        if (src == n) break;
+        ++src;
+        plain[used++] = 255;
+        if (src < n && !data[src]) {
+            ++src;
+        } else {
+            if (count == 1024 || 14 + 4 * count > n) goto done;
+            nop_jpeg_put32(out + 10 + 4 * count++, used - 1);
+        }
+    }
+    {
+        size_t header = 10 + 4 * count;
+        /* Also reserves the full worst-case write capacity for DEFLATE. */
+        if (n - used < header + 128) goto done;
+        memcpy(out, "NJE1", 4);
+        nop_jpeg_put32(out + 4, used);
+        out[8] = (uint8_t)count;
+        out[9] = (uint8_t)(count >> 8);
+        size_t packed = nop_jpeg_deflate_runs(plain, used, out + header, count);
+        if (!packed) memcpy(out + header, plain, used);
+        result = header + (packed ? packed : used);
+    }
+done:
+    free(plain);
+    return result;
 }
 #endif

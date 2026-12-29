@@ -13,6 +13,21 @@ from test_nop_font import hinted_font
 
 
 class FontCodecDispatch(unittest.TestCase):
+    def test_grouped_column_deltas_and_coordinate_runs(self):
+        # Two complete records and a literal tail. Both directions of
+        # modulo-256 wraparound occur across adjacent column values.
+        self.assertEqual(
+            nop_font._restore_columns(bytes((255, 2, 2, 254, 6, 0, 0, 3, 91)), 4),
+            bytes((255, 2, 6, 0, 1, 0, 6, 3, 91)))
+        flags = bytes((0x30, 0x06, 0x08, 2, 0x06))
+        for axis in (0, 1):
+            self.assertEqual(nop_font._restore_coordinates(b"abcdezyx", flags, axis),
+                             b"axbyczde")
+            for data, damaged in ((b"abcdezy", flags), (b"abcdezyxx", flags),
+                                  (b"", b"\x08"), (b"", b"\x0e\xff")):
+                with self.assertRaises(ValueError):
+                    nop_font._restore_coordinates(data, damaged, axis)
+
     def test_hybrid_uses_the_optional_font_encoder_when_present(self):
         import nop_whole
         module = SimpleNamespace(encode_font_fast=lambda data, workers: (b"quick", workers))
@@ -72,6 +87,52 @@ class NativeFontSplit(unittest.TestCase):
             directory.extend(struct.pack(">4sIII", tag, 0, 76 + len(body), len(data)))
             body.extend(data)
         return directory + body
+
+    @unittest.skipUnless(hasattr(nop_repack._native, "encode_font_hybrid"), "requires Hybrid encoder")
+    def test_grouped_hybrid_coordinate_widths_and_invalid_runs(self):
+        # Every four-point permutation of short and same bits on both
+        # axes, followed by a long run and a final single short point.
+        flags = bytearray()
+        for key in range(256):
+            for shift in (0, 2, 4, 6):
+                bits = key >> shift
+                flags.append(6 * (bits & 1) | 48 * ((bits >> 1) & 1))
+        flags.extend(b"\x08\xff\x06")
+        points = 1024 + 256 + 1
+        _, x, y = nop_font._flag_run(flags, 0, len(flags), points)
+        coords = bytes(i % 251 for i in range(x + y))
+        hints = b"\x01" * 1025
+        head = struct.pack(">hhhhhHH", 1, 0, 0, 0, 0, points - 1, len(hints))
+        raw = bytes(self._repeated_glyph(head + hints + flags + coords, 257)) + b"xyz"
+        native = nop_repack._native
+        frame = native.encode_font_hybrid(raw, 6)
+        self.assertEqual(frame, native.encode_font_hybrid(raw, 1))
+        header = list(struct.unpack_from("<30I", frame))
+        self.assertEqual(header[0], nop_font._layout(raw)[0] | (1 << 31))
+        self.assertEqual(native.decode_font(frame, len(raw)), raw)
+        with patch.object(native, "decode_font", return_value=None):
+            self.assertEqual(nop_font.decode(frame, len(raw)), raw)
+        pos = 120 + sum(word & 0x3fffffff for word in header[3:13:2])
+        end = pos + (header[13] & 0x3fffffff)
+        for last in (0x08, 0, 0x30):
+            # Truncated repeat, extra coordinate demand, unused bytes.
+            payload = zlib.compress((flags * 257)[:-1] + bytes((last,)))
+            header[13] = (2 << 30) | len(payload)
+            bad = struct.pack("<30I", *header) + frame[120:pos] + payload + frame[end:]
+            self.assertIsNone(native.decode_font(bad, len(raw)))
+            with self.assertRaises(ValueError):
+                nop_font.decode(bad, len(raw))
+
+    @unittest.skipUnless(hasattr(nop_repack._native, "encode_font_hybrid"), "requires Hybrid encoder")
+    def test_grouped_marker_requires_large_frame(self):
+        raw = hinted_font()
+        native = nop_repack._native
+        frame = native.encode_font_hybrid(raw, 6)
+        self.assertFalse(frame[3] & 128)
+        bad = frame[:3] + bytes([frame[3] | 128]) + frame[4:]
+        self.assertIsNone(native.decode_font(bad, len(raw)))
+        with self.assertRaises(ValueError):
+            nop_font.decode(bad, len(raw))
 
     @unittest.skipUnless(hasattr(nop_repack._native, "encode_font_hybrid"), "requires Hybrid encoder")
     def test_hybrid_parallel_flags_form_one_portable_stream(self):

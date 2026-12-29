@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: GPL-3.0-only
-"""Hybrid is an encoder policy. Readers use the unmodified v1 record types."""
+"""Hybrid selection, reader compatibility and byte-exact restoration."""
 from contextlib import redirect_stderr, redirect_stdout
 import hashlib
 import io
@@ -43,21 +43,32 @@ class Hybrid(unittest.TestCase):
         archive.unpack(target, self.root / "out")
         self.assertEqual(self.digest(self.source), self.digest(self.root / "out"))
 
+    def test_stats_name_native_and_escape_methods(self):
+        stream = io.StringIO()
+        with redirect_stdout(stream):
+            nop._show_stats({"source_bytes": 1, "archive_bytes": 2, "sha256": "0" * 64,
+                             "blocks": {14: 1, 15: 1, 16: 1, 17: 1}})
+        for name in ("NOP Stream", "Brunsli", "TrueType", "JPEG NJE1"):
+            self.assertIn(name, stream.getvalue())
+
     @unittest.skipUnless(hasattr(nop_repack._native, "encode_jpeg_runs"),
                          "requires the optional native JPEG block encoder")
-    def test_jpeg_runs_use_standard_blocks_and_keep_entropy_bytes(self):
+    def test_jpeg_runs_keep_entropy_bytes_without_native_decoder(self):
         rng = random.Random(9928)
         data = (b"\xff\xd8\xff" + rng.randbytes((1 << 20) - 3) +
                 rng.randbytes(9000) + b"\xff\x00\x05\xaa" * 50000 + b"\xff\xd9")
         (self.source / "scan.jpg").write_bytes(data)
         sizes = []
+        native = nop_repack._native
         for mode in ("fast", "hybrid"):
             archive_path = self.root / (mode + ".nop")
             archive.pack(self.source, archive_path, mode, workers=1)
             sizes.append(archive_path.stat().st_size)
             with patch.object(nop_repack, "_native", None):
                 stats = archive.verify(archive_path, stats=True)
-                self.assertEqual(nop_codec.DEFLATE in stats["blocks"], mode == "hybrid")
+                method = (nop_codec.JPEG_ESCAPES if hasattr(native, "encode_jpeg_escapes")
+                          else nop_codec.DEFLATE)
+                self.assertEqual(method in stats["blocks"], mode == "hybrid")
                 archive.unpack(archive_path, self.root / mode)
             self.assertEqual(self.digest(self.root / mode), self.digest(self.source))
         self.assertLess(sizes[1], sizes[0] - 150000)

@@ -62,13 +62,15 @@ Copyright © NOPECUBE LLC. The GPL-covered materials come without any warranty, 
 
 ## Compression and speed
 
-Try **Hybrid** from source with `python3 nop.py c Project -m hybrid -o Project.nop`. With the [optional native codecs](BUILD.md#optional-native-acceleration), Hybrid looks for repeated bytes in ICU conversion tables and repeated instructions in TrueType fonts. On macOS it also samples JPEG blocks for uneven bit frequencies and can compress parts of large text files, binary records, TAR files, fonts and universal executables in parallel.
+Try **Hybrid** in the 1.8.8 development source with `python3 nop.py c Project -m hybrid -o Project.nop`. With the [optional native codecs](BUILD.md#optional-native-acceleration), Hybrid can remove JPEG stuffing bytes, group related bytes in ICU tables and store differences within TrueType columns.
 
-On our **171-file folder**, the new Hybrid build used **61,525,983 bytes**, down from 61,576,867. It took 0.1494 s to pack and 0.1286 s to extract. Fast took 0.1165 s and 0.1288 s. Maximum made the smallest archive at 53,422,428 bytes.
+Archives that use these encodings require a NOP 1.8.8 reader with the necessary codecs. Add `--compatible` when packing to avoid the new encodings. The Microsoft Store app and GitHub 1.8.7 downloads are unchanged.
 
-We report median times from 51 folder rounds for Fast and Hybrid and three for Maximum on one Mac with the native launcher. Results depend on system load. All file hashes matched. The Python CLI and published downloads may give different results.
+On our **171-file folder**, Hybrid used **60,087,230 bytes**, down from 61,525,983. Maximum made the smallest archive at 53,422,428 bytes. Hybrid packed the folder in 0.1395 s and extracted it in 0.1289 s. Fast took 0.1113 s and 0.1278 s, respectively.
 
-[See all three workloads and methods](BENCHMARKS.md#hybrid-resource-comparison) · [Round totals](docs/velocity-rounds.csv) · [Earlier Hybrid results](BENCHMARKS.md#hybrid-codec-comparison) · [Five alternatives](BENCHMARKS.md#source-build-comparison)
+These are median times from 51 folder rounds for Fast and Hybrid and three for Maximum on one Mac with the native launcher. System load varied. Every restored file matched the original by SHA-256. The Python CLI and published packages may give different results.
+
+[All three workloads and test methods](BENCHMARKS.md#hybrid-lossless-transforms) · [Round totals](docs/transform-rounds.csv) · [Earlier Hybrid results](BENCHMARKS.md#hybrid-resource-comparison) · [Five alternatives](BENCHMARKS.md#source-build-comparison)
 
 ## NOP 1.8.7 downloads and benchmarks
 

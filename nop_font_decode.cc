@@ -105,6 +105,132 @@ bool decode(const Lane& lane) {
   return true;
 }
 
+// The offset's high bit identifies the grouped layout. All transforms
+// conserve byte counts. Header offsets in either layout are under 32 MiB.
+constexpr uint32_t kGrouped = UINT32_C(1) << 31;
+
+// Deinterleave complete records after differencing each column modulo
+// 256. The last incomplete record, if any, is copied literally.
+template<bool restore>
+void columns(const uint8_t* src, uint8_t* dst, size_t n, size_t width) {
+  const size_t count = n / width;
+  for (size_t j = 0; j < width; ++j) {
+    uint8_t prev = 0;
+    for (size_t i = 0; i < count; ++i) {
+      const size_t row = i * width + j, col = j * count + i;
+      if (restore) {
+        dst[row] = (prev += src[col]);
+      } else {
+        dst[col] = src[row] - prev;
+        prev = src[row];
+      }
+    }
+  }
+  for (size_t i = count * width; i < n; ++i) dst[i] = src[i];
+}
+
+#if defined(__aarch64__) && defined(__BYTE_ORDER__) && __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__
+// Four independent (short, same) pairs fit in one table index. The
+// forward permutation sends low bytes to the front and high bytes to
+// the back. The inverse gathers from the same positions.
+struct CoordinateShuffle {
+  uint8_t split[16]{};
+  uint8_t join[8]{};
+  uint8_t low = 0, high = 0;
+};
+constexpr std::array<CoordinateShuffle, 256> coordinate_shuffles() {
+  std::array<CoordinateShuffle, 256> table{};
+  for (unsigned key = 0; key < table.size(); ++key) {
+    auto& entry = table[key];
+    unsigned p = 0;
+    for (unsigned j = 0; j < 4; ++j) {
+      const unsigned pair = (key >> (2 * j)) & 3;
+      if (pair == 2) continue;  // Repeated coordinate.
+      if (pair == 0) {
+        const unsigned dst = 15 - entry.high++;
+        entry.split[dst] = p;
+        entry.join[p++] = dst;
+      }
+      entry.split[entry.low] = p;
+      entry.join[p++] = entry.low++;
+    }
+  }
+  return table;
+}
+constexpr auto kShuffle = coordinate_shuffles();
+#endif
+
+// All short magnitudes and the low bytes of long coordinates appear at
+// the front in point order. High bytes fill the back in reverse order.
+// Flags already describe every width, so no extra split points are needed.
+template<bool restore>
+bool coordinates(const uint8_t* src, uint8_t* dst, size_t n,
+                 const uint8_t* flags, size_t count, unsigned axis) {
+  size_t p = 0, front = 0, back = n;
+  for (size_t i = 0; i < count; ++i) {
+    const unsigned f = flags[i];
+#if defined(__aarch64__) && defined(__BYTE_ORDER__) && __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__
+    // Only process runs of four single flags. Sixteen remaining bytes
+    // guarantee disjoint 8-byte accesses at both ends of the lane.
+    if (count - i >= 4 && n - p >= 16) {
+      uint32_t word;
+      std::memcpy(&word, flags + i, 4);
+      if (!(word & 0x08080808u)) {
+        word >>= axis;
+        const uint32_t pairs = ((word >> 1) & 0x01010101u) | ((word >> 3) & 0x02020202u);
+        const auto& shuffle = kShuffle[(pairs * 0x01041040u) >> 24];
+        if (restore) {
+          const auto data = vcombine_u8(vld1_u8(src + front), vld1_u8(src + back - 8));
+          vst1_u8(dst + p, vqtbl1_u8(data, vld1_u8(shuffle.join)));
+        } else {
+          const auto data = vqtbl1q_u8(vld1q_u8(src + p), vld1q_u8(shuffle.split));
+          vst1_u8(dst + front, vget_low_u8(data));
+          vst1_u8(dst + back - 8, vget_high_u8(data));
+        }
+        front += shuffle.low;
+        back -= shuffle.high;
+        p += shuffle.low + shuffle.high;
+        i += 3;
+        continue;
+      }
+    }
+#endif
+    unsigned run = 1;
+    if (f & 8) {
+      if (++i >= count) return false;
+      run += flags[i];
+    }
+    if (f & (2u << axis)) {
+      if (run > n - p) return false;
+      do {
+        if (restore) dst[p++] = src[front++];
+        else dst[front++] = src[p++];
+      } while (--run);
+    } else if (!(f & (16u << axis))) {
+      if (2 * run > n - p) return false;
+      do {
+        if (restore) {
+          dst[p++] = src[--back];
+          dst[p++] = src[front++];
+        } else {
+          dst[--back] = src[p++];
+          dst[front++] = src[p++];
+        }
+      } while (--run);
+    }
+  }
+  return p == n;
+}
+
+template<bool restore>
+bool transform(unsigned idx, const uint8_t* src, uint8_t* dst, size_t len,
+               const uint8_t* flags, size_t count) {
+  if (idx == 6 || idx == 7)
+    return coordinates<restore>(src, dst, len, flags, count, idx - 6);
+  columns<restore>(src, dst, len, idx == 0 ? 4 : idx == 2 ? 1 : 2);
+  return true;
+}
+
 // Each call uses at most six codec instances, standard Brotli windows only.
 // Schedule long lanes first and let the last workers drain the smaller jobs.
 struct Jobs {
@@ -138,6 +264,7 @@ constexpr unsigned kOpcodeParts = 3;
 constexpr unsigned kMaxParts = kLanes + 1 + (kOpcodeParts - 1);
 
 struct EncodeJobs {
+  bool grouped = false;
   std::array<Bytes, kLanes> raw;
   std::array<EncodePart, kMaxParts> parts;
   std::array<EncodePart*, kMaxParts> order;
@@ -176,17 +303,32 @@ bool encode_part(EncodePart& part, const Bytes& lane) {
   return ok && part.stored;
 }
 
-void encode_worker(void* ctx, size_t) {
+void encode_worker(void* ctx, size_t) try {
   auto& jobs = *static_cast<EncodeJobs*>(ctx);
   while (jobs.ok.load(std::memory_order_relaxed)) {
     const unsigned index = jobs.next.fetch_add(1, std::memory_order_relaxed);
     if (index >= jobs.count) return;
     auto& part = *jobs.order[index];
+    const unsigned idx = part.lane;
+    // These lanes each occupy one job. They can transform in place of
+    // a separate pass while other workers compress flags and opcodes.
+    if (jobs.grouped && (idx == 0 || idx == 2 || idx == 3 || idx == 6 || idx == 7)) {
+      auto& lane = jobs.raw[idx];
+      const auto& flags = jobs.raw[5];
+      Bytes temp(lane.size());
+      if (!transform<false>(idx, lane.data(), temp.data(), lane.size(), flags.data(), flags.size())) {
+        jobs.ok.store(false, std::memory_order_relaxed);
+        return;
+      }
+      lane.swap(temp);
+    }
     if (!encode_part(part, jobs.raw[part.lane])) {
       jobs.ok.store(false, std::memory_order_relaxed);
       return;
     }
   }
+} catch (...) {
+  static_cast<EncodeJobs*>(ctx)->ok.store(false, std::memory_order_relaxed);
 }
 
 void worker(void* ctx, size_t) {
@@ -439,6 +581,31 @@ bool restore_hints(const Lane* fields, uint8_t* out) {
   dispatch_apply_f(ranges.size(), DISPATCH_APPLY_AUTO, ranges.data(), restore_range);
   for (auto& range : ranges) if (!range.ok) return false;
   return true;
+}
+
+// Restore independent streams concurrently. Use the original lane offsets
+// for the inverse layout so all writes remain disjoint, including the hint
+// stream, which spans exactly the combined size of lanes 9 through 13.
+struct RestoreGroup {
+  uint8_t* source;
+  uint8_t* target;
+  Lane* lanes;
+  bool ok[6] = {};
+};
+
+void restore_group(void* ctx, size_t i) {
+  auto& group = *static_cast<RestoreGroup*>(ctx);
+  constexpr unsigned order[] = {6, 7, 9, 0, 2, 3};
+  const unsigned idx = order[i];
+  Lane& lane = group.lanes[idx];
+  uint8_t* dst = group.target + (lane.data - group.source);
+  if (idx == 9) {
+    group.ok[i] = restore_hints(group.lanes + 9, dst);
+  } else {
+    const Lane& flags = group.lanes[5];
+    group.ok[i] = transform<true>(idx, lane.data, dst, lane.size, flags.data, flags.size);
+    lane.data = dst;
+  }
 }
 
 // A coordinate needs one byte when short, otherwise zero for a repeated
@@ -705,6 +872,8 @@ static size_t encode_font(const uint8_t* data, size_t size, uint8_t* dst,
 
   EncodeJobs jobs;
   if (!split_all(data, size, start, length, jobs.raw.data(), workers)) return 0;
+  const bool grouped = hybrid && size >= (1u << 20);
+  jobs.grouped = grouped;
   // Sample across the lane: early glyphs can have very different operands
   // from the rest. Prefer XOR only for a more concentrated distribution.
   auto& values = jobs.raw[11];
@@ -759,6 +928,7 @@ static size_t encode_font(const uint8_t* data, size_t size, uint8_t* dst,
       }
       // Keep metadata local. Use longer matches on related flags and
       // coordinates while leaving the byte-operand window at 1 MiB.
+      if (grouped && i == 2) quality = 1;
       if (i == 0) window = 15;
       if (i == 5 || i == 6 || i == 7) window = 21;
     }
@@ -785,7 +955,7 @@ static size_t encode_font(const uint8_t* data, size_t size, uint8_t* dst,
     encode_worker(&jobs, 0);
   }
   if (!jobs.ok.load(std::memory_order_relaxed)) return 0;
-  store32(dst, start);
+  store32(dst, start | (grouped ? kGrouped : 0));
   store32(dst + 4, length);
   size_t pos = kHeader;
   unsigned next = 0;
@@ -820,7 +990,8 @@ extern "C" size_t nop_font_hybrid(const uint8_t* data, size_t size, uint8_t* dst
 
 extern "C" int nop_font_decode(const uint8_t* data, size_t stored, uint8_t* dst, size_t expected) {
   if (!data || !dst || stored < kHeader || stored > expected || expected > kLimit) return 0;
-  size_t start = le32(data), length = le32(data + 4);
+  const bool grouped = le32(data) & kGrouped;
+  size_t start = le32(data) & ~kGrouped, length = le32(data + 4);
   if (!length || length > expected || start > expected - length || le32(data + 8) != expected - length)
     return 0;
 
@@ -841,6 +1012,7 @@ extern "C" int nop_font_decode(const uint8_t* data, size_t stored, uint8_t* dst,
     if (i >= 9) hint_size += size;
   }
   if (raw != expected || pos != stored) return 0;
+  if (grouped && (expected < (1u << 20) || fields[3].size % 2)) return 0;
   if (expected >= 4u << 20) {
     std::sort(jobs.lanes.begin(), jobs.lanes.end(),
               [](const Lane* a, const Lane* b) { return a->stored > b->stored; });
@@ -850,12 +1022,26 @@ extern "C" int nop_font_decode(const uint8_t* data, size_t stored, uint8_t* dst,
   }
   if (!jobs.ok.load(std::memory_order_relaxed)) return 0;
 
+  Buffer scratch(nullptr, std::free);
+  uint8_t* hints = nullptr;
+  if (grouped) {
+    scratch.reset(static_cast<uint8_t*>(std::malloc(expected)));
+    if (!scratch) return 0;
+    RestoreGroup group{buffer.get(), scratch.get(), fields};
+    dispatch_apply_f(6, DISPATCH_APPLY_AUTO, &group, restore_group);
+    for (bool ok : group.ok) if (!ok) return 0;
+    hints = scratch.get() + expected - hint_size;
+  }
+
   std::memcpy(dst, fields[0].data, start);
   std::memcpy(dst + start + length, fields[0].data + start, expected - start - length);
   Layout font;
   if (!layout(dst, expected, start, length, font)) return 0;
 
-  Buffer hints(static_cast<uint8_t*>(std::malloc(std::max<size_t>(1, hint_size))), std::free);
-  if (!hints || !restore_hints(fields + 9, hints.get())) return 0;
-  return glyphs(font, fields, {nullptr, hints.get(), 0, hint_size, 0}, dst + start, length);
+  if (!grouped) {
+    scratch.reset(static_cast<uint8_t*>(std::malloc(std::max<size_t>(1, hint_size))));
+    hints = scratch.get();
+    if (!hints || !restore_hints(fields + 9, hints)) return 0;
+  }
+  return glyphs(font, fields, {nullptr, hints, 0, hint_size, 0}, dst + start, length);
 }

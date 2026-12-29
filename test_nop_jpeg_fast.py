@@ -1,15 +1,42 @@
 # SPDX-License-Identifier: GPL-3.0-only
-"""Cross-check sparse JPEG DEFLATE records using the standard zlib reader."""
+"""Cross-check JPEG run coding and escape removal with portable readers."""
 
 import ctypes
 from pathlib import Path
 import random
 import shutil
+import struct
 import subprocess
 import sys
 import tempfile
 import unittest
 import zlib
+
+from nop_codec import JPEG_ESCAPES, decode_block
+
+
+class EscapeRecords(unittest.TestCase):
+    def test_marker_exceptions_and_invalid_extents(self):
+        prefix = b"\xff\xd8\xff\xe1"
+        compact = prefix + b"\xff\x00abc" * 300 + b"\xff"
+        expected = prefix + b"\xff\x00\x00abc" * 300 + b"\xff"
+        header = struct.pack("<4sIHIII", b"NJE1", len(compact), 3, 0, 2, len(compact)-1)
+        packed = zlib.compress(compact)
+        for body in (compact, packed):
+            self.assertEqual(decode_block(JPEG_ESCAPES, header + body, len(expected)), expected)
+        for bad in (b"", header, header + packed[:-1], header + packed + b".",
+                    header + zlib.compress(compact + b"a"), header + compact + b"!",
+                    b"XXX1" + header[4:] + packed, header[:8] + b"\xff\xff" + packed,
+                    header[:4] + struct.pack("<I", 1 << 31) + header[8:] + packed):
+            with self.assertRaises(ValueError):
+                decode_block(JPEG_ESCAPES, bad, len(expected))
+        for offsets in ((0, 0, 2), (2, 0, 3), (0, 1, 2), (0, 2, 4), (0, 2, len(compact))):
+            with self.assertRaises(ValueError):
+                decode_block(JPEG_ESCAPES, header[:10] + struct.pack("<III", *offsets)
+                             + packed, len(expected))
+        for n in (len(expected)-1, len(expected)+1):
+            with self.assertRaises(ValueError):
+                decode_block(JPEG_ESCAPES, header + packed, n)
 
 
 @unittest.skipUnless(sys.platform != "win32" and shutil.which("cc"), "requires a Unix C compiler")
@@ -24,6 +51,9 @@ class FastJpeg(unittest.TestCase):
 #include "nop_jpeg_fast.h"
 size_t pack(const uint8_t *src, size_t n, uint8_t *out) {
     return nop_jpeg_fast_deflate(src, n, out);
+}
+size_t escapes(const uint8_t *src, size_t n, uint8_t *out) {
+    return nop_jpeg_escape_pack(src, n, out);
 }
 uint32_t checksum(const uint8_t *src, size_t n) {
     return nop_jpeg_adler(src, n);
@@ -40,6 +70,27 @@ uint32_t checksum(const uint8_t *src, size_t n) {
         cls.pack = native.pack
         cls.pack.argtypes = [ctypes.c_char_p, ctypes.c_size_t, ctypes.c_void_p]
         cls.pack.restype = ctypes.c_size_t
+        cls.escapes = native.escapes
+        cls.escapes.argtypes = cls.pack.argtypes
+        cls.escapes.restype = cls.pack.restype
+
+    def test_escape_map_boundaries_and_incompressible_fallback(self):
+        rng = random.Random(5183)
+        for n in (4096, 65535, 65536, 65537, (1 << 20)-1, 1 << 20):
+            for k in (0, 1, 15, 16, 31, 32, 63, 64, 65):
+                data = (b"A" * k + b"\xff\xd9\xff\xff\x00" + b"\xff\x00" * 900
+                        + rng.randbytes(n-k-1806).replace(b"\xff", b"\x7f") + b"\xff")
+                out = ctypes.create_string_buffer(n + 32)
+                stored = self.escapes(data, n, out)
+                self.assertGreater(stored, 0)
+                self.assertLess(stored, n)
+                self.assertEqual(out.raw[n:], bytes(32))
+                self.assertEqual(decode_block(JPEG_ESCAPES, out.raw[:stored], n), data)
+        for data in (b"\xff\x00" * 2047, b"\xff" * 4096, rng.randbytes(65536),
+                     b"\xff\x00" * 3000 + b"\xff\xd1" * 1025, b"\xff" * ((1 << 20)+1)):
+            out = ctypes.create_string_buffer(len(data) + 32)
+            self.assertEqual(self.escapes(data, len(data), out), 0)
+            self.assertEqual(out.raw[len(data):], bytes(32))
 
     def check(self, data):
         out = ctypes.create_string_buffer(len(data) + 16)

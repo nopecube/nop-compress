@@ -1072,15 +1072,20 @@ class _Writer:
         # Containers with already-compressed image/font data usually gain
         # little from the full block search. Keep exact history references.
         import zlib
-        from nop_codec import RAW, DEFLATE
-        jpeg_runs = None
+        from nop_codec import RAW, DEFLATE, JPEG_ESCAPES
+        jpeg_runs = jpeg_escapes = None
         if self.mode == "hybrid" and first.startswith(b"\xff\xd8\xff"):
             from nop_repack import _native
             jpeg_runs = getattr(_native, "encode_jpeg_runs", None)
+            jpeg_escapes = getattr(_native, "encode_jpeg_escapes", None)
 
         def literal(data, _mode, *, ceiling=BLOCK):
             # Keep block references and sparse patches, but avoid re-running
             # DEFLATE over a complete media block for a small header saving.
+            if jpeg_escapes is not None:
+                packed = jpeg_escapes(data)
+                if packed and len(packed) < min(len(data), ceiling):
+                    return JPEG_ESCAPES, packed
             if jpeg_runs is not None:
                 packed = jpeg_runs(data)
                 if packed and len(packed) < min(len(data), ceiling):

@@ -112,6 +112,58 @@ class ResourcePlanes(unittest.TestCase):
 
     @unittest.skipUnless(hasattr(nop_repack._native, "encode_stream_hybrid"),
                          "hybrid native resource codec not built")
+    def test_hybrid_byte_tables_and_bounded_dictionary_hint(self):
+        buf = bytearray(self.raw)
+        start = 13 << 20
+        buf[(12 << 20)+12:(12 << 20)+16] = b"Brk "
+        struct.pack_into("<I", buf, start+48, 0)
+        for header, expected in ((32, 1), (8, 2)):
+            struct.pack_into("<H", buf, start, header)
+            raw = bytes(buf)
+            wire = nop_repack._native.encode_stream_hybrid(raw, 4)
+            words = struct.unpack_from("<5I", wire, 12)
+            self.assertEqual([word >> 28 for word in words], [0, 1, 2, expected, 2])
+            self.assertEqual(codec.decode(wire, len(raw)), raw)
+
+    @unittest.skipUnless(hasattr(nop_repack._native, "encode_lane"),
+                         "native Brotli encoder not built")
+    def test_reference_frame_stable_page_order_and_restarts(self):
+        # Assemble a frame without the ICU encoder. The first two regions
+        # share a bucket pass. A byte table, a full 512 Ki-pair block and
+        # a group boundary each force the following keys to start fresh.
+        size = 16 << 20
+        block = 512 << 10
+        tail = 64 + 2 * block + 16
+        page = 2 << 28
+        words = (0, page | 16, page | 32, (1 << 28) | 48, page | 64, page | tail)
+        wire = bytearray(struct.pack("<4s4H6I", b"NSI2", 1, 4, 1, 0, *words))
+        wire += bytes(12) * 2  # two raw eight-byte planes for region zero
+        wire += bytes(4) + b"ijklmnopBDFHACEG12345678" + b"x"*block + b"abcdefgh"
+        wire += bytes(4) + b"\x02\x01"*4 + bytes(8) + b"90abcdef" + b"\x03"*block + b"\x01"*8
+        half = (size - tail) // 2
+        parts = (half + (3 << 20) - 1) // (3 << 20)
+        for _ in range(2):
+            for j in range(parts):
+                length = half*(j+1)//parts - half*j//parts
+                payload = nop_repack._native.encode_lane(bytes(length))
+                wire += struct.pack("<I", len(payload)) + payload
+        expected = bytearray(size)
+        expected[16:48:2] = b"ABCDEFGHijklmnop"
+        expected[17:32:2] = b"\x02\x01"*4
+        expected[48:64] = b"1234567890abcdef"
+        expected[64:tail-16] = b"x\x03"*block
+        expected[tail-16:tail:2] = b"abcdefgh"
+        expected[tail-15:tail:2] = b"\x01"*8
+        self.assertEqual(codec.decode(bytes(wire), size), expected)
+        for index, word in [(0, page), (1, (3 << 28) | 16), (1, (1 << 28) | 32),
+                            (1, page | 17), (1, page | size)]:
+            broken = wire.copy()
+            struct.pack_into("<I", broken, 12+index*4, word)
+            with self.assertRaises(ValueError):
+                codec.decode(bytes(broken), size)
+
+    @unittest.skipUnless(hasattr(nop_repack._native, "encode_stream_hybrid"),
+                         "hybrid native resource codec not built")
     def test_hybrid_ordered_index_with_and_without_adjacent_aliases(self):
         hybrid = nop_repack._native.encode_stream_hybrid
         starts = [1024, 5 << 20, 12 << 20, 13 << 20]

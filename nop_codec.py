@@ -52,10 +52,12 @@ RAW, DEFLATE, BZIP2, XZ, NUMERIC, NUMERIC_DEFLATE, PERIOD, TABLE, PLANES = range
 RECORDS = 9
 EMBEDDED = 10
 LEX = 11
+JPEG_ESCAPES = 17
 _EMBEDDED_HEADER = struct.Struct("<BI")
 # Keep the original tie order even if two workers finish in a different order.
 _RANK = {kind: i for i, kind in enumerate(
-    (RAW, PERIOD, DEFLATE, NUMERIC, NUMERIC_DEFLATE, PLANES, TABLE, BZIP2, XZ, RECORDS, EMBEDDED, LEX))}
+    (RAW, PERIOD, DEFLATE, NUMERIC, NUMERIC_DEFLATE, PLANES, TABLE, BZIP2, XZ, RECORDS, EMBEDDED, LEX,
+     JPEG_ESCAPES))}
 _TYPE = {1: "B", 2: "H", 4: "I", 8: "Q"}
 _CHANNELS = (1, 2, 3, 4, 8)
 _GROUP = 64
@@ -923,6 +925,32 @@ def encode_embedded(data, mode, ceiling):
     return None
 
 
+def _jpeg_escapes(payload, raw_size):
+    """Reinsert JPEG stuffing, excluding the exact recorded marker offsets."""
+    if not 10 < len(payload) < raw_size or payload[:4] != b"NJE1":
+        raise ValueError("invalid JPEG escape header")
+    size, count = struct.unpack_from("<IH", payload, 4)
+    header = 10 + 4 * count
+    if (not (raw_size + 1) // 2 <= size < raw_size or count > 1024
+            or not 0 < len(payload) - header <= size):
+        raise ValueError("invalid JPEG escape sizes")
+    data = payload[header:]
+    if len(data) < size:
+        data = _inflate(data, size)
+    if len(data) != size or size + data.count(b"\xff") - count != raw_size:
+        raise ValueError("incorrect JPEG escape count")
+    chunks = []
+    pos = 0
+    for (i,) in struct.iter_unpack("<I", payload[10:header]):
+        if i < pos or i >= size or data[i] != 255 or (i + 1 < size and not data[i + 1]):
+            raise ValueError("invalid JPEG marker offset")
+        chunks.append(data[pos:i].replace(b"\xff", b"\xff\x00"))
+        chunks.append(b"\xff")
+        pos = i + 1
+    chunks.append(data[pos:].replace(b"\xff", b"\xff\x00"))
+    return b"".join(chunks)
+
+
 def decode_block(kind: int, payload: bytes, raw_size: int) -> bytes:
     """Decode exactly one framed block and reject truncation, overflow and junk."""
     if not 0 <= raw_size <= MAX_BLOCK or len(payload) > MAX_BLOCK:
@@ -937,6 +965,8 @@ def decode_block(kind: int, payload: bytes, raw_size: int) -> bytes:
             data = payload * count + payload[:tail]
         elif kind == DEFLATE:
             data = _inflate(payload, raw_size)
+        elif kind == JPEG_ESCAPES:
+            data = _jpeg_escapes(payload, raw_size)
         elif kind == BZIP2:
             data = _bunzip(payload, raw_size)
         elif kind == XZ:

@@ -13,6 +13,8 @@ import sys
 import zlib
 
 _LIMIT = 64 << 20
+_GROUPED = 1 << 31  # Stored in the glyph offset, outside its size range.
+_GROUPED_MIN = 1 << 20
 _LANES = 14
 _HEADER = struct.Struct("<II" + "II" * _LANES)
 _TABLE = struct.Struct(">4sIII")
@@ -355,6 +357,50 @@ def _decode_lane(args):
     return raw
 
 
+def _restore_columns(data, width):
+    """Undo byte deltas within each column, preserving a partial last row."""
+    count = len(data) // width
+    out = bytearray(len(data))
+    for j in range(width):
+        prev = 0
+        for i in range(count):
+            prev = (prev + data[j * count + i]) & 255
+            out[i * width + j] = prev
+    out[count * width:] = data[count * width:]
+    return out
+
+
+def _restore_coordinates(data, flags, axis):
+    """Merge coordinate magnitudes and reversed high bytes using flag runs."""
+    out = bytearray(len(data))
+    pos = front = i = 0
+    back = len(data)
+    short, same = 2 << axis, 16 << axis
+    while i < len(flags):
+        f = flags[i]
+        i += 1
+        count = 1
+        if f & 8:
+            _bounds(i < len(flags))
+            count += flags[i]
+            i += 1
+        if f & short:
+            _bounds(count <= back - front)
+            out[pos:pos+count] = data[front:front+count]
+            front += count
+            pos += count
+        elif not f & same:
+            _bounds(2 * count <= back - front)
+            for _ in range(count):
+                back -= 1
+                out[pos] = data[back]
+                out[pos + 1] = data[front]
+                front += 1
+                pos += 2
+    _bounds(front == back)
+    return out
+
+
 def decode(payload, size):
     _bounds(0 < size <= _LIMIT and _HEADER.size <= len(payload) <= size)
     if sys.platform == "darwin" and size <= 32 << 20:
@@ -365,6 +411,10 @@ def decode(payload, size):
             if result is not None:
                 return result
     g, gs, *lengths = _HEADER.unpack_from(payload)
+    grouped = bool(g & _GROUPED)
+    if grouped:
+        g &= ~_GROUPED
+        _bounds(size >= _GROUPED_MIN and lengths[6] % 2 == 0)
     _bounds(0 < gs <= size and g <= size - gs and lengths[0] == size - gs)
     _bounds(sum(lengths[::2]) == size and
             sum(n & _SIZE_MASK for n in lengths[1::2]) == len(payload)-_HEADER.size)
@@ -383,6 +433,12 @@ def decode(payload, size):
             lanes = list(pool.map(_decode_lane, fields))
     else:
         lanes = list(map(_decode_lane, fields))
+    if grouped:
+        lanes[0] = _restore_columns(lanes[0], 4)
+        lanes[2] = _restore_columns(lanes[2], 1)
+        lanes[3] = _restore_columns(lanes[3], 2)
+        for axis in (0, 1):
+            lanes[6 + axis] = _restore_coordinates(lanes[6 + axis], lanes[5], axis)
     out = bytearray(size)
     outer = lanes[0]
     out[:g], out[g+gs:] = outer[:g], outer[g:]

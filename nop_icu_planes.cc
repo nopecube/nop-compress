@@ -29,7 +29,7 @@ void put32(uint8_t *p, size_t v) { put16(p, v); put16(p + 2, v >> 16); }
 struct Region {
     std::string_view name, directory;
     uint32_t start = 0, length = 0, type = 0;
-    uint8_t group = 0, section = 1, page = 0;
+    uint8_t group = 0, section = 1, page = 0, layout = 0;
 };
 
 // ResB packs keys, 16-bit strings and 32-bit tables into a single item.
@@ -170,6 +170,21 @@ bool classify(const uint8_t *src, size_t size, std::vector<Region> &rows, Counts
 
 enum class Effort { Standard, Quick, Hybrid };
 
+// CmnD contains both byte streams and 16-bit tables. Keep byte streams
+// contiguous. In the tables, low bytes with the same high byte commonly
+// represent a smaller alphabet (script, table index or dictionary node).
+// Decoding uses the layout, never these fallible resource hints.
+void choose_layout(const uint8_t *src, Region &row) {
+    if (!row.start || row.length < 16) return;
+    const uint8_t *p = src + row.start;
+    size_t header = u16(p);
+    const bool byte_trie = row.group == 2 && header >= 16 &&
+        header + 20 <= row.length && !p[8] && (u32(p + header + 16) & 7) == 0;
+    const bool byte_table = row.group == 0 && p[2] == 0xda && p[3] == 0x27 &&
+        (!memcmp(p + 12, "Brk ", 4) || !memcmp(p + 12, "unam", 4));
+    row.layout = byte_trie || byte_table ? 1 : 2;
+}
+
 struct Chunk {
     size_t offset, length;
     const uint8_t *bytes = nullptr;
@@ -219,20 +234,89 @@ size_t matching_pairs(const uint8_t *p, size_t length) {
 
 struct Lane {
     size_t length = 0;
+    uint8_t layout = 0;
     std::vector<Span> spans;
     size_t cost() const { return length; }
 };
 
+// Layout 2 is a stable counting sort of the low bytes keyed by their paired
+// high bytes. The original sequence of high bytes is sufficient to recreate
+// every bucket boundary, with no lengths or untrusted indices on the wire.
+template<bool Encode>
+static void by_page(const uint8_t *__restrict input, uint8_t *__restrict output,
+                    const Lane &lane) {
+    const Span &first = lane.spans.front();
+    const size_t offset = first.offset;
+    const size_t high = offset + first.half;
+    if constexpr (Encode) {
+        for (const auto &s : lane.spans)
+            for (size_t j = 0; j < s.length; ++j)
+                output[s.offset + s.half + j] = input[s.start + 2 * j + 1];
+    }
+    const uint8_t *keys = (Encode ? output : input) + high;
+    // Four independent histograms avoid serial updates for repeated pages.
+    // Every aligned 16-byte region contributes a multiple of eight pairs.
+    uint32_t bins[4][256]{};
+    for (size_t j = 0; j < lane.length; j += 4) {
+        ++bins[0][keys[j]];
+        ++bins[1][keys[j + 1]];
+        ++bins[2][keys[j + 2]];
+        ++bins[3][keys[j + 3]];
+    }
+    auto *next = bins[0];
+    for (size_t j = 0; j < 256; ++j) next[j] += bins[1][j] + bins[2][j] + bins[3][j];
+    uint32_t pos = 0;
+    for (size_t j = 0; j < 256; ++j) {
+        uint32_t count = next[j];
+        next[j] = pos;
+        pos += count;
+    }
+    for (const auto &s : lane.spans) {
+        for (size_t j = 0; j < s.length; j += 8) {
+            // In long script runs all eight keys are equal. Advance their
+            // shared cursor once and expose a contiguous copy to the compiler.
+            uint64_t pages;
+            memcpy(&pages, keys + j, sizeof(pages));
+            const uint8_t first_page = keys[j];
+            if (pages == uint64_t(first_page) * 0x0101010101010101ULL) {
+                size_t at = offset + next[first_page];
+                next[first_page] += 8;
+                for (size_t k = 0; k < 8; ++k) {
+                    if constexpr (Encode) output[at + k] = input[s.start + 2 * (j + k)];
+                    else {
+                        output[s.start + 2 * (j + k)] = input[at + k];
+                        output[s.start + 2 * (j + k) + 1] = first_page;
+                    }
+                }
+                continue;
+            }
+            for (size_t k = j; k < j + 8; ++k) {
+                uint8_t page = keys[k];
+                size_t at = offset + next[page]++;
+                if constexpr (Encode) {
+                    output[at] = input[s.start + 2 * k];
+                } else {
+                    output[s.start + 2 * k] = input[at];
+                    output[s.start + 2 * k + 1] = page;
+                }
+            }
+        }
+        keys += s.length;
+    }
+}
+
 template<class Job, class Fn>
 bool parallel(std::vector<Job> &chunks, unsigned workers, Fn run);
 
-// The first half of each group holds even bytes, the second half odd
-// bytes. Every region is even in length. No implicit alignment or padding.
+// Every region contributes exactly half its bytes to each plane.
+// Brotli piece boundaries are independent of the layout blocks.
 template<bool Encode>
 bool arrange(const std::vector<Region> &rows, const Counts &counts,
              const uint8_t *input, uint8_t *output, std::vector<Chunk> *chunks,
              unsigned workers = 8, Effort effort = Effort::Standard) {
-    constexpr size_t limit = 512u << 10;  // Byte pairs per job.
+    // This block size and the restarts at layout and group changes are
+    // part of the layout-2 format, independent of the worker count.
+    constexpr size_t limit = 512u << 10;
     std::vector<Lane> lanes;
     size_t begin = 0, offset = 0;
     for (size_t n : counts) {
@@ -281,13 +365,23 @@ bool arrange(const std::vector<Region> &rows, const Counts &counts,
             }
         }
         if (input) {
+            const size_t before = lanes.size();
             for (size_t i = begin; i < begin + n; ++i) {
                 const Region &row = rows[i];
                 for (size_t j = 0; j < row.length / 2;) {
-                    if (lanes.empty() || lanes.back().length == limit) lanes.emplace_back();
+                    if (lanes.size() == before || lanes.back().length == limit ||
+                        lanes.back().layout != row.layout) {
+                        lanes.emplace_back();
+                        lanes.back().layout = row.layout;
+                    }
                     Lane &lane = lanes.back();
                     size_t take = std::min(row.length / 2 - j, limit - lane.length);
-                    lane.spans.push_back({row.start + 2 * j, pos, half, take});
+                    if (row.layout == 1) {
+                        lane.spans.push_back({row.start + j, pos, half, take});
+                        lane.spans.push_back({row.start + row.length / 2 + j, pos + half, half, take});
+                    } else {
+                        lane.spans.push_back({row.start + 2 * j, pos, half, take});
+                    }
                     lane.length += take;
                     j += take;
                     pos += take;
@@ -298,7 +392,16 @@ bool arrange(const std::vector<Region> &rows, const Counts &counts,
         begin += n;
     }
     return lanes.empty() || parallel(lanes, workers, [&](const Lane &lane) {
-        for (const auto &s : lane.spans) transpose<Encode>(input, output, s);
+        if (lane.layout == 2) {
+            by_page<Encode>(input, output, lane);
+        } else if (lane.layout == 1) {
+            for (const auto &s : lane.spans) {
+                if constexpr (Encode) memcpy(output + s.offset, input + s.start, s.length);
+                else memcpy(output + s.start, input + s.offset, s.length);
+            }
+        } else {
+            for (const auto &s : lane.spans) transpose<Encode>(input, output, s);
+        }
         return true;
     });
 }
@@ -363,6 +466,8 @@ static size_t encode_planes(const uint8_t *src, size_t size, uint8_t *dst, unsig
         if (!classify(src, size, rows, counts, fast)) return 0;
         std::vector<Chunk> chunks;
         std::unique_ptr<uint8_t[]> planes(new uint8_t[size]);
+        if (effort == Effort::Hybrid)
+            for (auto &row : rows) choose_layout(src, row);
         if (!arrange<true>(rows, counts, src, planes.get(), &chunks, workers, effort)) return 0;
         if (!parallel(chunks, workers, [&](Chunk &c) {
             c.encoded.reset(new uint8_t[c.length]);
@@ -381,7 +486,9 @@ static size_t encode_planes(const uint8_t *src, size_t size, uint8_t *dst, unsig
             if (effort == Effort::Hybrid && c.quick == 2 && !c.converter_window)
                 window = c.sample_high ? 19 : 20;
             if (c.converter_window && matching_pairs(c.bytes, c.length) >= kSamplePairs / 8) {
-                c.quick = 4;
+                // Sorting the low bytes by page has already brought related
+                // entries together. Reserve the deeper search for high bytes.
+                if (c.converter_window == 20) c.quick = 4;
                 window = c.converter_window;
             }
             if (BrotliEncoderCompress(fast ? c.quick : c.quality, window, BROTLI_MODE_GENERIC, c.length,
@@ -394,7 +501,10 @@ static size_t encode_planes(const uint8_t *src, size_t size, uint8_t *dst, unsig
         memcpy(dst, "NSI2", 4);
         for (size_t i = 0; i < kClasses; ++i) put16(dst + 4 + i * 2, counts[i]);
         size_t pos = kHeader;
-        for (const auto &row : rows) { put32(dst + pos, row.start); pos += 4; }
+        for (const auto &row : rows) {
+            put32(dst + pos, row.start | (uint32_t(row.layout) << 28));
+            pos += 4;
+        }
         for (const auto &c : chunks) {
             size_t n = c.stored ? c.stored : c.length;
             if (size - pos <= n + 4) return 0;
@@ -434,12 +544,15 @@ extern "C" int nop_planes_decode(const uint8_t *src, size_t stored, uint8_t *dst
         order.reserve(n);
         size_t pos = kHeader;
         for (auto &row : rows) {
-            row.start = u32(src + pos);
+            const uint32_t word = static_cast<uint32_t>(u32(src + pos));
+            row.start = word & 0x0fffffffu;
+            row.layout = word >> 28;
+            if (row.layout > 2) return 0;
             pos += 4;
             if (row.start >= size || row.start % 16) return 0;
             order.push_back(&row);
         }
-        if (rows[0].start != 0) return 0;
+        if (rows[0].start != 0 || rows[0].layout) return 0;
         std::sort(order.begin(), order.end(), [](const Region *a, const Region *b) {
             return a->start < b->start;
         });

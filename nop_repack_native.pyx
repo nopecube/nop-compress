@@ -9,6 +9,20 @@ from libcpp.vector cimport vector
 
 cdef extern from "nop_jpeg_fast.h" nogil:
     size_t nop_jpeg_fast_deflate(const uint8_t*, size_t, uint8_t*) noexcept
+    size_t nop_jpeg_escape_pack(const uint8_t*, size_t, uint8_t*) noexcept
+
+
+def encode_jpeg_escapes(bytes data):
+    """Return an NJE1 block only if its exception map pays for itself."""
+    cdef size_t size = len(data), stored
+    if size < 4096 or size > (1 << 20):
+        return None
+    cdef bytes out = PyBytes_FromStringAndSize(NULL, size)
+    cdef uint8_t* dst = <uint8_t*><char*>out
+    cdef const uint8_t* src = data
+    with nogil:
+        stored = nop_jpeg_escape_pack(src, size, dst)
+    return out[:stored] if 0 < stored < size else None
 
 
 def encode_jpeg_runs(bytes data):
