@@ -170,6 +170,41 @@ class ParallelDCT(unittest.TestCase):
             with self.subTest(missing=missing), self.assertRaises(ValueError):
                 nop_repack.decode(shared(active - {missing}), len(expected))
 
+    def test_shared_model_offsets_for_long_zero_runs(self):
+        # Each block has a zero DC, three ZRLs (positions 1, 17, 33)
+        # and an implicit EOB. The AC tables have full mass on symbol F0.
+        def marker(tag, data):
+            return bytes((255, tag)) + struct.pack(">H", len(data) + 2) + data
+
+        dc = bytes(15) + bytes([1, 0])
+        ac = bytes(15) + bytes([2, 240, 0])
+        frame = struct.pack(">BHHB", 8, 1536, 2048, 3) + bytes.fromhex(
+            "01 11 00 02 11 00 03 11 00")
+        header = (b"\xff\xd8" + marker(219, bytes(1) + bytes([1]) * 64) +
+                  marker(192, frame) + marker(196, bytes(1) + dc + bytes([16]) + ac) +
+                  marker(218, bytes.fromhex("03 01 00 02 00 03 00 00 3f 00")))
+        states = struct.pack("<4Q", *([1 << 24] * 4))
+        units = 32 * 256
+        strip = (bytes(9) + b"\1") * (units * 3)
+        expected = header + strip * 6 + b"\xff\xd9"
+        prefix = (b"NJD4" + struct.pack("<II", len(header), 0) +
+                  struct.pack("<III", units, len(strip), len(states)) * 6 + header)
+
+        def payload(count, active):
+            tables = (b"\x01\x1f\xff" * 36 +
+                      bytes([1, 31 + (count << 5), 255]) * 24 +
+                      b"".join(b"\x01\xff\xf0\xff" if i in active else b"\0"
+                               for i in range(60, 648)))
+            return prefix + tables + states * 6
+
+        contexts = {62, 230, 284, 356, 524, 578}
+        self.assertEqual(nop_repack.decode(payload(3, contexts), len(expected)), expected)
+        with self.assertRaises(ValueError):
+            nop_repack.decode(payload(3, contexts - {578}), len(expected))
+        # A fourth ZRL would move beyond the end of the block.
+        with self.assertRaises(ValueError):
+            nop_repack.decode(payload(4, range(60, 648)), len(expected))
+
     def test_count_fields_and_restart_alignment(self):
         raw = restart_image()
         frame = nop_repack._native.encode_dct(raw, len(raw), 6)

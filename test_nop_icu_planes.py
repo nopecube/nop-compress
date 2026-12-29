@@ -221,6 +221,40 @@ class ResourcePlanes(unittest.TestCase):
 
     @unittest.skipUnless(hasattr(nop_repack._native, "encode_lane"),
                          "native Brotli encoder not built")
+    def test_decode_crossing_lanes_and_incomplete_brotli_tail(self):
+        # Three uneven pieces per plane cross the 512 Ki-pair lane cuts.
+        # Neither a correct prefix nor a lane completed early can excuse
+        # a short final output, extra bytes, or an unfinished last stream.
+        size = (16 << 20) + 48
+        frame = bytearray(struct.pack("<4s4H2I", b"NSI2", 1, 1, 0, 0, 0, (2 << 28) | 16))
+        frame += bytes(24)
+        half = (size - 16) // 2
+        encode = nop_repack._native.encode_lane
+        for val in (b"A", b"B"):
+            for i in range(3):
+                length = half * (i + 1) // 3 - half * i // 3
+                data = encode(val * length)
+                offset = len(frame)
+                frame += struct.pack("<I", len(data)) + data
+        original = bytes(16) + b"AB" * half
+        self.assertEqual(codec.decode(bytes(frame), size), original)
+        # The same bytes are also valid differences. Layout 3 restores the
+        # low plane in place, including lanes released before a piece ends.
+        # Each 512 Ki-pair restart is a multiple of the 256-value cycle.
+        delta = frame.copy()
+        struct.pack_into("<I", delta, 16, (3 << 28) | 16)
+        cycle = bytes(v for i in range(1, 257) for v in ((65 * i) & 255, 66))
+        expected = bytes(16) + cycle * (half // 256) + cycle[:2 * (half % 256)]
+        self.assertEqual(codec.decode(bytes(delta), size), expected)
+        for bad in (data[:-1], data + b"x", encode(b"B" * (length - 1)),
+                    encode(b"B" * (length + 1)), encode(b"B" * (length // 2))):
+            broken = bytes(frame[:offset]) + struct.pack("<I", len(bad)) + bad
+            with self.assertRaises(ValueError):
+                codec.decode(broken, size)
+        self.assertEqual(codec.decode(bytes(frame), size), original)
+
+    @unittest.skipUnless(hasattr(nop_repack._native, "encode_lane"),
+                         "native Brotli encoder not built")
     def test_many_layout_transitions_use_bounded_restore(self):
         # More than 128 small alternating lanes followed by a long region
         # forces the two-pass path. No lane may skip its first or last byte.

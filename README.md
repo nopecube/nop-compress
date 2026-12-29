@@ -62,15 +62,15 @@ Copyright © NOPECUBE LLC. The GPL-covered materials come without any warranty, 
 
 ## Compression and speed
 
-Try **Hybrid** in the 1.8.15 development source with `python3 nop.py c Project -m hybrid -o Project.nop`. The [optional native codecs](BUILD.md#optional-native-acceleration) batch JPEG byte stuffing, restore ICU tables in parallel and tune the match search for wide records.
+Try **Hybrid** in the 1.8.16 development source with `python3 nop.py c Project -m hybrid -o Project.nop`. The [optional native codecs](BUILD.md#optional-native-acceleration) handle JPEG entropy data, restore ICU tables in parallel and compress TrueType data in separate streams.
 
 The `NJD4` and `NJP1` JPEG frames and ICU `NSI2` layout 3 require version 1.8.13 or later with the relevant native codecs. Earlier frame types remain readable. Use `--compatible` to share unencrypted archives with older installations. The Microsoft Store app and GitHub 1.8.7 downloads are unchanged.
 
-On our **171-file folder**, Hybrid used **56,945,801 bytes**, compared with 57,000,165 for Hybrid 1.8.14 and 53,422,428 for Maximum. Hybrid packed the folder in 0.1883 s and extracted it in 0.1657 s. Fast took 0.1145 s and 0.1393 s, respectively.
+On our **171-file folder**, Hybrid used **56,892,345 bytes**, compared with 56,945,801 for Hybrid 1.8.15 and 53,422,428 for Maximum. Hybrid packed the folder in 0.2437 s and extracted it in 0.1757 s. Fast took 0.1327 s and 0.1571 s, respectively.
 
 These are medians from 51 Fast and Hybrid folder rounds on one Mac with the native launcher. We measured Maximum and the previous Hybrid build in three complete rounds. Every restored file matched the original by SHA-256. Results from the Python CLI and distributed applications may differ.
 
-[All three workloads and test methods](BENCHMARKS.md#hybrid-decode-comparison) · [Round totals](docs/decode-rounds.csv) · [Earlier Hybrid results](BENCHMARKS.md#hybrid-timing-comparison) · [Five alternatives](BENCHMARKS.md#source-build-comparison)
+[All three workloads and test methods](BENCHMARKS.md#hybrid-reader-comparison) · [Round totals](docs/runtime-rounds.csv) · [Earlier Hybrid results](BENCHMARKS.md#hybrid-decode-comparison) · [Five alternatives](BENCHMARKS.md#source-build-comparison)
 
 ## NOP 1.8.7 downloads and benchmarks
 

@@ -633,7 +633,8 @@ bool parallel(std::vector<Job> &chunks, unsigned workers, Fn run) {
     return ok.load();
 }
 
-bool expand(const Chunk &c, uint8_t *dst) {
+template<class Release>
+bool expand(const Chunk &c, uint8_t *dst, size_t prefix, Release release) {
     if (!c.stored) {
         memcpy(dst + c.offset, c.bytes, c.length);
         return true;
@@ -643,9 +644,23 @@ bool expand(const Chunk &c, uint8_t *dst) {
     if ((c.bytes[0] & 1) && ((c.bytes[0] >> 1) & 7) > 5) return false;
     BrotliDecoderState *s = BrotliDecoderCreateInstance(nullptr, nullptr, nullptr);
     if (!s) return false;
+    // For long output, the bounded window is needed in full anyway.
+    // Reserve it once to avoid reallocating the intermediate ring.
+    if (c.length > (2u << 20))
+        BrotliDecoderSetParameter(s, BROTLI_DECODER_PARAM_DISABLE_RING_BUFFER_REALLOCATION, 1);
     const uint8_t *input = c.bytes;
     uint8_t *output = dst + c.offset;
     size_t in = c.stored, out = c.length;
+    if (prefix) {
+        out = prefix;
+        const auto status = BrotliDecoderDecompressStream(s, &in, &input, &out, &output, nullptr);
+        if (status != BROTLI_DECODER_RESULT_NEEDS_MORE_OUTPUT || out) {
+            BrotliDecoderDestroyInstance(s);
+            return false;
+        }
+        release();
+        out = c.length - prefix;
+    }
     auto status = BrotliDecoderDecompressStream(s, &in, &input, &out, &output, nullptr);
     BrotliDecoderDestroyInstance(s);
     return status == BROTLI_DECODER_RESULT_SUCCESS && !in && !out;
@@ -658,7 +673,7 @@ struct PendingLane {
     const Lane *lane;
     uint8_t *input;
     uint8_t *output;
-    uint32_t depends;
+    uint64_t depends;
 };
 
 static void restore_lane(void *context) {
@@ -680,17 +695,27 @@ struct LaneGroup {
 // ordinary two-pass path so queue overhead stays bounded.
 bool pipeline(std::vector<Chunk> &chunks, const std::vector<Lane> &lanes,
               uint8_t *planes, uint8_t *dst) {
+    // Give each piece two completion bits. The first releases lanes
+    // that fit entirely in the decoded prefix. The second covers every
+    // crossing lane and the remainder. Raw pieces use only the second.
+    const auto prefix = [](const Chunk &c) -> size_t {
+        return c.stored && c.length >= (1u << 20) ? c.length * 3 / 4 : 0;
+    };
     std::vector<PendingLane> jobs;
     jobs.reserve(lanes.size());
     for (const Lane &lane : lanes) {
         const Span &first = lane.spans.front();
         const size_t lo = first.offset, hi = lo + first.half;
-        uint32_t depends = 0;
+        uint64_t depends = 0;
         for (size_t i = 0; i < chunks.size(); ++i) {
             const Chunk &c = chunks[i];
-            if ((c.offset < lo + lane.length && c.offset + c.length > lo) ||
-                (c.offset < hi + lane.length && c.offset + c.length > hi))
-                depends |= uint32_t(1) << i;
+            for (size_t start : {lo, hi}) {
+                const size_t end = start + lane.length;
+                if (c.offset < end && c.offset + c.length > start) {
+                    const bool needs_tail = end > c.offset + prefix(c);
+                    depends |= uint64_t(1) << (2 * i + needs_tail);
+                }
+            }
         }
         if (!depends) return false;
         jobs.push_back({&lane, planes, dst, depends});
@@ -706,21 +731,24 @@ bool pipeline(std::vector<Chunk> &chunks, const std::vector<Lane> &lanes,
         else if (c.stored * 4 >= c.length) c.priority = 4 * c.length;
         else if (c.stored * 8 > c.length) c.priority = c.length;
     }
-    std::atomic<uint32_t> done{0};
+    std::atomic<uint64_t> done{0};
     auto queue = dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0);
     // This guard joins all submitted jobs even after a failed stream.
     // It must be destroyed before the stable jobs vector and both buffers.
     LaneGroup pending;
     if (!pending.group) return false;
     return parallel(chunks, 10, [&](const Chunk &c) {
-        if (!expand(c, planes)) return false;
-        const uint32_t bit = uint32_t(1) << (&c - chunks.data());
-        // Only the final dependency submits each lane. Acquire the prior
-        // writers' completed bytes before handing them to the queue.
-        const uint32_t ready = done.fetch_or(bit, std::memory_order_acq_rel) | bit;
-        for (auto &job : jobs)
-            if ((job.depends & bit) && (job.depends & ready) == job.depends)
-                dispatch_group_async_f(pending.group, queue, &job, restore_lane);
+        const uint64_t bit = uint64_t(1) << (2 * (&c - chunks.data()));
+        auto notify = [&](uint64_t flag) {
+            // Only the final dependency submits the lane. Acquire all prior
+            // writers before handing their completed bytes to the queue.
+            const uint64_t ready = done.fetch_or(flag, std::memory_order_acq_rel) | flag;
+            for (auto &job : jobs)
+                if ((job.depends & flag) && (job.depends & ready) == job.depends)
+                    dispatch_group_async_f(pending.group, queue, &job, restore_lane);
+        };
+        if (!expand(c, planes, prefix(c), [&] { notify(bit); })) return false;
+        notify(bit << 1);
         return true;
     });
 }
@@ -752,19 +780,14 @@ static size_t encode_planes(const uint8_t *src, size_t size, uint8_t *dst, unsig
                 const size_t repeats = matching_pairs(planes.get() + c.offset, c.length);
                 if (c.long_history && repeats <= kSamplePairs / 4)
                     c.long_history = false;
-                if (c.sample_high) {
-                    if (repeats >= kSamplePairs / 2) c.quick = 2;
-                    // Runs of zero padding are cheap to find. Spend a deeper
-                    // search on recurring nonzero pages in mixed string pools.
-                    if (repeats >= kSamplePairs / 2 && repeats < kSamplePairs * 3 / 4) {
-                        size_t zeros = 0;
-                        for (size_t i = 0; i < kSamplePairs; ++i)
-                            zeros += !planes[c.offset + i * c.length / kSamplePairs];
-                        if (zeros < kSamplePairs / 2) {
-                            c.quick = 4;
-                            c.priority = 5 * c.length;
-                            continue;
-                        }
+                // A long run of identical bytes needs little search. Mixed
+                // script pages with frequent but shorter runs benefit from
+                // deeper matches, even when zero is the dominant high byte.
+                if (c.sample_high && repeats >= kSamplePairs / 2) {
+                    c.quick = repeats < kSamplePairs * 3 / 4 ? 4 : 3;
+                    if (c.quick == 4) {
+                        c.priority = 5 * c.length;
+                        continue;
                     }
                 }
                 if (c.quick > 1)
@@ -778,12 +801,12 @@ static size_t encode_planes(const uint8_t *src, size_t size, uint8_t *dst, unsig
             int window = 22;
             // Bound the deep dictionary search to 512 KiB. Compact mixed
             // tables have fewer long runs and benefit from a wider search.
-            if (effort == Effort::Hybrid && c.quick == 4) window = 19;
-            if (effort == Effort::Hybrid && c.quick == 2 && !c.converter_window) {
+            if (effort == Effort::Hybrid && (c.quick == 4 || (c.sample_high && c.quick == 3)))
+                window = 19;
+            else if (effort == Effort::Hybrid && c.quick == 2 && !c.converter_window) {
                 // Long byte tries have local repetition in their high bytes.
                 // A small history also limits decoder working memory.
                 if (c.dictionary_high) window = 17;
-                else if (c.sample_high) window = 19;
                 else if (c.length < (2u << 20)) c.quick = 3;
                 else window = 20;
             }
@@ -794,9 +817,9 @@ static size_t encode_planes(const uint8_t *src, size_t size, uint8_t *dst, unsig
                 window = c.converter_window;
             }
             // Repetitive resource data can afford a longer history.
-            // Shorter searches on offsets keep the final table chunk
+            // A shorter window on offsets keeps the final table chunk
             // from dominating the latency of the parallel batch.
-            if (c.table_high) { c.quick = 2; window = 20; }
+            if (c.table_high) { c.quick = 3; window = 20; }
             if (c.long_history) { c.quick = 3; window = 21; }
             if (BrotliEncoderCompress(fast ? c.quick : c.quality, window, BROTLI_MODE_GENERIC, c.length,
                                       c.bytes, &stored, c.encoded.get()) && stored < c.length) {
@@ -910,7 +933,9 @@ extern "C" int nop_planes_decode(const uint8_t *src, size_t stored, uint8_t *dst
         if (chunks.size() <= 32 && lanes.size() <= 128)
             return pipeline(chunks, lanes, planes.get(), dst);
 #endif
-        if (!parallel(chunks, 8, [&](const Chunk &c) { return expand(c, planes.get()); })) return 0;
+        if (!parallel(chunks, 8, [&](const Chunk &c) {
+                return expand(c, planes.get(), 0, [] {});
+            })) return 0;
         return parallel(lanes, 8, [&](const Lane &l) {
             unpack_lane(planes.get(), dst, l);
             return true;

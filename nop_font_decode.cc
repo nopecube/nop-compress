@@ -476,6 +476,9 @@ struct EncodePart {
     // The longer match search on flags and tables can outweigh a larger
     // coordinate lane. Start those jobs early enough to overlap them.
     if (lane == 12) return 4 * length;
+    // Low PUSHW bytes have few short matches. Start this deep search
+    // alongside coordinates instead of leaving it to the last worker.
+    if (lane == 13 && quality == 4) return 7 * length;
     return length * (quality >= 4 ? 4 : quality >= 2 ? 2 : 1);
   }
 };
@@ -541,6 +544,28 @@ void xor_differences(uint8_t* bytes, size_t i) {
     std::memcpy(bytes + i, &current, 8);
   }
   while (--i) bytes[i] ^= bytes[i - 1];
+}
+
+// Budget one deeper search for the packet whose XOR deltas are the
+// least concentrated. Sample equally many adjacent byte pairs per packet,
+// excluding each packet's initial literal. Count equal pairs online.
+unsigned diffuse_operands(const Bytes& values) {
+  constexpr size_t samples = 2048;
+  unsigned best = 0, minimum = samples * samples;
+  for (unsigned j = 0; j < kSections; ++j) {
+    const size_t start = values.size() * j / kSections;
+    const size_t size = values.size() * (j + 1) / kSections - start;
+    unsigned counts[256]{}, collisions = 0;
+    for (size_t k = 0; k < samples; ++k) {
+      const size_t i = start + 1 + k * (size - 1) / samples;
+      collisions += counts[values[i] ^ values[i - 1]]++;
+    }
+    if (collisions < minimum) {
+      minimum = collisions;
+      best = j;
+    }
+  }
+  return best;
 }
 
 void encode_worker(void* ctx, size_t) try {
@@ -1189,6 +1214,9 @@ static size_t encode_font(const uint8_t* data, size_t size, uint8_t* dst,
     jobs.xor_packets = use_xor && packets;
     if (use_xor && !packets) xor_differences(values.data(), values.size());
   }
+  const unsigned deep_packet = jobs.opcode_ans && jobs.xor_packets &&
+                               values.size() <= kSections * (1u << 20)
+                                   ? diffuse_operands(values) : kSections;
   size_t raw = 0;
   for (unsigned i = 0; i < kLanes; ++i) {
     const size_t n = jobs.raw[i].size();
@@ -1241,7 +1269,15 @@ static size_t encode_font(const uint8_t* data, size_t size, uint8_t* dst,
       part.independent = independent;
       part.offset = n * j / parts;
       part.length = n * (j + 1) / parts - part.offset;
-      part.quality = quality;
+      // The first flags often span more distinct glyph shapes. Give
+      // that search a smaller share of the stream. FLUSH boundaries
+      // remain internal to Brotli and require no extra archive field.
+      if (jobs.opcode_ans && i == 5 && parts == 2) {
+        const size_t split = n * 2 / 5;
+        part.offset = j ? split : 0;
+        part.length = j ? n - split : split;
+      }
+      part.quality = i == 11 && j == deep_packet ? 4 : quality;
       part.window = window;
       part.stored = BrotliEncoderMaxCompressedSize(part.length) + (parts > 1 ? 64 : 0);
       part.packed.reset(new uint8_t[part.stored]);

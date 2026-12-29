@@ -103,6 +103,9 @@ bool expand(const uint8_t *src, size_t n, uint8_t *out, size_t size) {
   if (!blocks || blocks > 4 * size || !first || first > last || last > 63)
     return false;
   Code codes[256]{};
+  // Ordinary AC events use the packed sequential representation.
+  // EOB runs use their high nibble for width, so retain the raw codes.
+  uint32_t events[256]{};
   unsigned bit = 0, idx = 22;
   for (unsigned i = 1; i <= 16; ++i) {
     unsigned count = src[5 + i];
@@ -110,6 +113,8 @@ bool expand(const uint8_t *src, size_t n, uint8_t *out, size_t size) {
     while (count--) {
       unsigned s = src[idx++];
       if (codes[s].width || (s & 15) > 10) return false;
+      unsigned width = s & 15;
+      events[s] = ((i + width) << 27) | (bit << width);
       codes[s] = Code{uint16_t(bit++), uint8_t(i)};
     }
     bit *= 2;
@@ -123,10 +128,13 @@ bool expand(const uint8_t *src, size_t n, uint8_t *out, size_t size) {
     int count = reader.read<true>(kDc + bucket(prev), amp);
     if (count < 0 || unsigned(count) > last - first + 1) return false;
     unsigned pos = first, width = 0;
+#if defined(__clang__)
+#pragma clang loop unroll_count(2)
+#endif
     for (unsigned i = unsigned(count); i; --i) {
       if (pos > last) return false;
       int s = reader.read<false>(spectral(width > 2, pos, i), amp);
-      if (s < 0 || !sink.symbol(codes[s], s & 15, amp)) return false;
+      if (s < 0 || !sink.packed(events[s], amp)) return false;
       pos += 1 + (s >> 4);
       width = s & 15;
     }

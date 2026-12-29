@@ -120,10 +120,17 @@ struct Emit {
     // nonempty symbol. Store the first four bytes, advancing only by
     // the number of complete bytes. Residual bits stay in the register.
     const uint32_t wide = uint32_t((bits << (64 - count)) >> 32);
+#if (defined(__clang__) || defined(__GNUC__)) && defined(__BYTE_ORDER__) && \
+    __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__
+    // A single unaligned store avoids four separate byte writes.
+    const uint32_t swapped = __builtin_bswap32(wide);
+    memcpy(pending + size, &swapped, sizeof(swapped));
+#else
     pending[size] = uint8_t(wide >> 24);
     pending[size + 1] = uint8_t(wide >> 16);
     pending[size + 2] = uint8_t(wide >> 8);
     pending[size + 3] = uint8_t(wide);
+#endif
     size += count / 8;
     count %= 8;
     return true;
@@ -364,9 +371,11 @@ inline unsigned spectral(unsigned c, unsigned pos, unsigned left) {
 constexpr unsigned kAc4 = 60, kBands = 21, kStride = 14 * kBands;
 constexpr unsigned kModels4 = kAc4 + 2 * kStride;
 static_assert(kModels4 <= (1u << 11), "event context overflow");
-inline unsigned spectrum(unsigned c, unsigned pos, unsigned left, unsigned width) {
+// The decoder indexes the flat table by 64 * position + remaining codes.
+// Store each model's first slot so the next rANS lookup needs no multiply.
+inline unsigned spectrum_offset(unsigned c, unsigned index, unsigned width) {
   static constexpr auto table = [] {
-    std::array<std::array<uint16_t, 64>, 64> t{};
+    std::array<uint32_t, 64 * 64> t{};
     for (unsigned i = 0; i < 64; ++i) {
       unsigned band = 0;
       for (unsigned edge : {1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 12, 14, 17, 20,
@@ -376,12 +385,15 @@ inline unsigned spectrum(unsigned c, unsigned pos, unsigned left, unsigned width
       for (unsigned n = 0; n < 64; ++n) {
         unsigned group = (n > 1) + (n > 3) + (8 * n > slots) +
                          (4 * n > slots) + (2 * n > slots) + (4 * n > 3 * slots);
-        t[i][n] = uint16_t(kAc4 + 14 * band + 2 * group);
+        t[i * 64 + n] = (kAc4 + 14 * band + 2 * group) << kNewScale;
       }
     }
     return t;
   }();
-  return table[pos][left] + kStride * (c != 0) + (width > 2);
+  return table[index] + ((kStride * (c != 0) + (width > 2)) << kNewScale);
+}
+inline unsigned spectrum(unsigned c, unsigned pos, unsigned left, unsigned width) {
+  return spectrum_offset(c, pos * 64 + left, width) >> kNewScale;
 }
 
 struct Predictor {
@@ -708,12 +720,15 @@ template <bool Predicted, bool Shared = false> struct CountedReader {
     }
     return true;
   }
-  template <bool Count> int read(unsigned ctx, unsigned &amp) {
+  template <bool Count, bool Scaled = false>
+  int read(unsigned ctx, unsigned &amp) {
+    static_assert(!Scaled || Shared, "precomputed offsets require NJD4");
     // Commit the lane once, after a possible 32-bit refill.
     const unsigned idx = which;
     uint64_t x = states[idx];
     which = (which + 1) & (Predicted ? 3u : 1u);
-    unsigned v = entries[ctx * kTotal + (x & (kTotal - 1))].packed;
+    unsigned offset = Scaled ? ctx : ctx * kTotal;
+    unsigned v = entries[offset + (x & (kTotal - 1))].packed;
     x = (x >> kScale) * ((v >> 8) & 4095) + (v >> 20);
     if constexpr (!Count) {
       unsigned w = v & 15;
@@ -767,16 +782,26 @@ template <bool Predicted, bool Shared = false> struct CountedReader {
       if (!n)
         return true;
       unsigned pos = 2 + (first >> 4), prior = first & 15;
+      // The first AC symbol is already consumed. For NJD4, keep position
+      // and remaining count in one index until the count reaches zero.
+      if constexpr (Shared)
+        pos = pos * 64 + prev - 1;
+#if defined(__clang__)
+#pragma clang loop unroll_count(2)
+#endif
       for (unsigned left = prev - 1; left; --left) {
-        if (pos >= 64)
+        if (pos >= (Shared ? 4096 : 64))
           return false;
-        ctx = Shared ? spectrum(c, pos, left, prior) : spectral(c, pos, left);
-        int s = read<false>(ctx, amp);
+        ctx = Shared ? spectrum_offset(c, pos, prior) : spectral(c, pos, left);
+        int s = read<false, Shared>(ctx, amp);
         prior = s & 15;
         if (s < 0 || !emit.packed(h[s], amp))
           return false;
-        pos += 1 + (s >> 4);
+        // Move forward 1 + run slots and consume one remaining code.
+        pos += Shared ? 64 * (1 + (s >> 4)) - 1 : 1 + (s >> 4);
       }
+      if constexpr (Shared)
+        pos >>= 6;
       return pos == 64 || (pos < 64 && emit.packed(h[0], 0));
     }
     unsigned amp = 0;

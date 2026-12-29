@@ -173,8 +173,11 @@ class NativeFontSplit(unittest.TestCase):
         rng = random.Random(771)
         count, pushes, word_groups = 91, 8193, 365
         hint_bytes = pushes * 6 + word_groups * 17
-        header = struct.pack(">hhhhhHH", 1, 0, 0, 0, 0, 1, hint_bytes)
-        glyph = header + b"\0" * hint_bytes + b"\x39\x01"
+        # Cross the flag split threshold with a non-aligned glyph count.
+        # Both coordinates are unchanged, so these flags consume no deltas.
+        flags = b"\x31" * 12001
+        header = struct.pack(">hhhhhHH", 1, 0, 0, 0, 0, len(flags) - 1, hint_bytes)
+        glyph = header + b"\0" * hint_bytes + flags
         raw = self._repeated_glyph(glyph, count)
         start = struct.unpack_from(">I", raw, 12 + 16 + 8)[0]
         for k in range(count):
@@ -182,6 +185,11 @@ class NativeFontSplit(unittest.TestCase):
             stop = i + 6 * pushes
             raw[i:stop:6] = b"\xb2" * pushes
             values = rng.randbytes(pushes)
+            # Correlated triples favor XOR, except for a noisier interior
+            # region. The deeper search must work away from packet zero.
+            raw[i+1:stop:6] = values
+            raw[i+2:stop:6] = values if not 32 <= k < 45 else values[::-1]
+            raw[i+3:stop:6] = values
             raw[i+4:stop:6] = values.translate(bytes(96 + (v & 7) for v in range(256)))
             raw[i+5:stop:6] = values.translate(bytes(32 + (v & 7) for v in range(256)))
             # PUSHW[8] uses the three-byte contexts for its high byte lane.
@@ -218,6 +226,8 @@ class NativeFontSplit(unittest.TestCase):
         words = struct.unpack_from("<30I", frame)
         self.assertEqual(words[0] >> 28, 15)
         self.assertEqual(words[21] >> 30, 0)
+        self.assertGreater(words[12], 1 << 20)
+        self.assertEqual(words[25] >> 30, 3)
         self.assertEqual(words[27] >> 30, 0)
         self.assertEqual(native.decode_font(frame, len(raw)), raw)
         with patch.object(native, "decode_font", return_value=None):
