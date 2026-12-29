@@ -167,6 +167,65 @@ class NativeFontSplit(unittest.TestCase):
             self.assertEqual(nop_font.decode(frame, len(raw)), raw)
 
     @unittest.skipUnless(hasattr(nop_repack._native, "encode_font_hybrid"), "requires Hybrid encoder")
+    def test_opcode_models_with_independent_states_and_invalid_headers(self):
+        # PUSHB[3], three operand bytes, then a correlated pair of opcodes.
+        # Every glyph has a distinct program. The final packet is uneven.
+        import random
+        rng = random.Random(771)
+        count, pushes = 91, 8193
+        header = struct.pack(">hhhhhHH", 1, 0, 0, 0, 0, 1, pushes * 6)
+        glyph = header + b"\0" * (6 * pushes) + b"\x39\x01"
+        raw = self._repeated_glyph(glyph, count)
+        start = struct.unpack_from(">I", raw, 12 + 16 + 8)[0]
+        for k in range(count):
+            i = start + k * len(glyph) + len(header)
+            stop = i + 6 * pushes
+            raw[i:stop:6] = b"\xb2" * pushes
+            values = rng.randbytes(pushes)
+            raw[i+4:stop:6] = values.translate(bytes(96 + (v & 31) for v in range(256)))
+            raw[i+5:stop:6] = values.translate(bytes(32 + (v & 31) for v in range(256)))
+        raw = bytes(raw)
+        native = nop_repack._native
+        frame = native.encode_font_hybrid(raw, 8)
+        self.assertEqual(frame, native.encode_font_hybrid(raw, 1))
+        words = struct.unpack_from("<30I", frame)
+        self.assertEqual(words[0] >> 29, 7)
+        self.assertEqual(words[21] >> 30, 0)
+        self.assertEqual(native.decode_font(frame, len(raw)), raw)
+        with patch.object(native, "decode_font", return_value=None):
+            self.assertEqual(nop_font.decode(frame, len(raw)), raw)
+
+        def reject(offset, replacement):
+            bad = frame[:offset] + replacement + frame[offset+len(replacement):]
+            self.assertIsNone(native.decode_font(bad, len(raw)))
+            with self.assertRaises(ValueError):
+                nop_font.decode(bad, len(raw))
+
+        reject(0, struct.pack("<I", words[0] & ~(1 << 30)))
+        reject(84, struct.pack("<I", words[21] | (1 << 30)))
+        packet = 120 + sum(n & 0x3fffffff for n in words[3:21:2]) + 20
+        reject(packet, b"\xff\xff")
+        pairs = struct.unpack_from("<H", frame, packet)[0]
+        first = packet + 2 + pairs * 2
+        reject(first, b"\x01\x01")
+        self.assertGreaterEqual(pairs, 2)
+        reject(packet + 4, frame[packet + 2:packet + 4])
+        # A nonempty model must sum to 1024 and its frequencies are positive.
+        cursor = first
+        nonempty = None
+        for _ in range(256 + pairs):
+            count, = struct.unpack_from("<H", frame, cursor)
+            if count and nonempty is None:
+                nonempty = cursor
+            cursor += 2 + 3 * count
+        self.assertIsNotNone(nonempty)
+        reject(nonempty + 3, b"\0\0")
+        reject(nonempty + 3, b"\x01\x04")
+        reject(cursor, bytes(4))
+        # Only fifteen bytes remain for four initial uint32 states.
+        reject(packet - 20, struct.pack("<I", cursor - packet + 15))
+
+    @unittest.skipUnless(hasattr(nop_repack._native, "encode_font_hybrid"), "requires Hybrid encoder")
     def test_independent_hint_packets_restart_xor_and_validate_sizes(self):
         # The two hint lanes each have 8193 * 257 raw bytes. The cuts
         # cross glyphs and fall on different values of the XOR predictor.

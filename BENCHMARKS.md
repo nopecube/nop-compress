@@ -1,6 +1,209 @@
 # NOP Compress benchmarks
 
-[Hybrid entropy](#hybrid-entropy-comparison) · [Hybrid DCT](#hybrid-dct-comparison) · [Hybrid transforms](#hybrid-lossless-transforms) · [Hybrid resources](#hybrid-resource-comparison) · [Hybrid codecs](#hybrid-codec-comparison) · [Mixed data](#hybrid-on-mixed-data) · [Hybrid streams](#hybrid-stream-comparison) · [JPEG, ICU and TrueType](#jpeg-icu-and-truetype-on-macos) · [Hybrid on macOS](#hybrid-mode-on-macos) · [macOS CLI speed comparison](#macos-cli-speed-comparison) · [Source build comparison](#source-build-comparison) · [Source measurements (CSV)](docs/source-results.csv)
+[Hybrid prediction](#hybrid-prediction-comparison) · [Hybrid entropy](#hybrid-entropy-comparison) · [Hybrid DCT](#hybrid-dct-comparison) · [Hybrid transforms](#hybrid-lossless-transforms) · [Hybrid resources](#hybrid-resource-comparison) · [Hybrid codecs](#hybrid-codec-comparison) · [Mixed data](#hybrid-on-mixed-data) · [Hybrid streams](#hybrid-stream-comparison) · [JPEG, ICU and TrueType](#jpeg-icu-and-truetype-on-macos) · [Hybrid on macOS](#hybrid-mode-on-macos) · [macOS CLI speed comparison](#macos-cli-speed-comparison) · [Source build comparison](#source-build-comparison) · [Source measurements (CSV)](docs/source-results.csv)
+
+## Hybrid prediction comparison
+
+On December 29, 2026 UTC, NOPECUBE LLC compared the **1.8.11 development build** with [Hybrid 1.8.10](#hybrid-entropy-comparison). The new Hybrid build compressed the 171-file folder to **57,692,599 bytes**. This saved **896,963 bytes** and closed 17.36% of the previous gap to Maximum. Hybrid used **4,270,171 more bytes** than Maximum. Compared with Fast, Hybrid used 49.42% more time to pack and 7.65% more time to extract.
+
+[All 1,065 trials](docs/prediction-trials.csv) · [Round totals](docs/prediction-rounds.csv) · [Archive format](FORMAT.md)
+
+### Size and speed together
+
+We checked whether Hybrid used at most as many bytes as Maximum and finished both packing and extraction at least as quickly as Fast in the same round. Maximum produced a constant archive size for each workload in its three rounds. The folder threshold was 53,422,428 bytes. The counts below include ties.
+
+| Workload | Rounds | At most Maximum bytes | Pack and extract within Fast times | All three |
+|---|---:|---:|---:|---:|
+| 171 files in one folder | 51 | 0 | 0 | 0 |
+| 27 real inputs | 9 | 0 | 0 | 0 |
+| 28 inputs | 3 | 0 | 0 | 0 |
+
+### How Hybrid handles these files
+
+For eligible baseline JPEGs, Hybrid uses the first horizontal AC coefficient of the current and preceding blocks to predict the DC difference. It estimates how many AC tokens to expect from nearby blocks and related color components. Six independent packets each use four interleaved entropy states. The reader reconstructs the original Huffman stream and preserves the quantized coefficients, metadata and scan bytes.
+
+For ICU data, Hybrid groups short dictionary tables by byte value, schedules expensive converter jobs earlier and tunes the search window for mixed high bytes. The macOS launcher can use up to ten workers for ICU and eight for TrueType in Hybrid mode. For fonts with long instruction sequences the encoder compares a sample of opcodes against Brotli. It can code six independent packets using four rANS states each and select the probability table from the preceding one or two instructions. PUSH operands remain separate.
+
+The `NJD3` JPEG format and context-coded TrueType opcodes require the 1.8.11 reader with the relevant codecs. The reader also accepts `NJD1` and `NJD2`. Use `--compatible` when sharing unencrypted archives with older installations. The Microsoft Store app and the GitHub 1.8.7 downloads are unchanged.
+
+### JPEG frame choices and measured changes
+
+The six JPEG archives used `NJD3` (5), `NJE1` (1), with counts in parentheses. Each input produced identical archive bytes across its nine Hybrid runs. Case numbers match the trial CSV. The table compares the three rounds that included both Hybrid builds. A positive time change means 1.8.11 took longer. The last row compares the medians of the six-file totals from those rounds.
+
+| Case | Hybrid method | 1.8.10 bytes | 1.8.11 bytes | Bytes saved | Pack change (ms) | Extract change (ms) |
+|---|---|---:|---:|---:|---:|---:|
+| JPEG 5 | NJE1 | 2,466,639 | 2,466,639 | 0 | 0.00 | -0.45 |
+| JPEG 6 | NJD3 | 4,520,824 | 4,391,379 | 129,445 | +0.61 | -0.65 |
+| JPEG 7 | NJD3 | 2,496,262 | 2,440,930 | 55,332 | -0.75 | -1.64 |
+| JPEG 12 | NJD3 | 1,375,382 | 1,291,173 | 84,209 | -0.32 | -1.74 |
+| JPEG 13 | NJD3 | 1,196,272 | 1,097,157 | 99,115 | -0.04 | -1.84 |
+| JPEG 19 | NJD3 | 2,117,576 | 2,093,092 | 24,484 | -0.57 | -1.79 |
+| All six | — | 14,172,955 | 13,780,370 | 392,585 | -2.43 | -7.60 |
+
+### JPEG, ICU and TrueType sizes
+
+These rows compare six JPEGs, one ICU data file and one TrueType font as separate inputs. A positive number in the saved column means the new build produced a smaller archive.
+
+| Input | Previous Hybrid (bytes) | Hybrid (bytes) | Saved (bytes) | Maximum (bytes) |
+|---|---:|---:|---:|---:|
+| JPEG | 14,172,955 | 13,780,370 | 392,585 | 12,300,343 |
+| ICU | 9,864,740 | 9,811,784 | 52,956 | 8,330,309 |
+| TrueType | 12,601,133 | 12,149,711 | 451,422 | 11,480,737 |
+
+The ICU archive used `NSI2`. The TrueType archive used rANS for opcodes and Brotli for operands. It used six independent streams for each of the opcode and operand channels. Both files produced identical archives across the nine Hybrid runs for that input.
+
+Across the 27 real inputs, the difference between Hybrid and Maximum was 4,268,123 bytes. These eight files accounted for 3,630,476 bytes of the difference. The other 19 inputs accounted for 637,647 bytes.
+
+Even if Hybrid matched Maximum on all eight inputs, it would still need to save 637,647 bytes elsewhere to match the total. Cases 27 and 4 account for 474,994 of those bytes.
+
+### Where time changed since 1.8.10
+
+These timings use the three rounds with both Hybrid builds. We added the individual command times for each file type within each round, then took the median of the three totals.
+
+| Input | 1.8.10 pack | 1.8.11 pack | 1.8.10 extract | 1.8.11 extract |
+|---|---:|---:|---:|---:|
+| JPEG | 95.46 ms | 93.03 ms | 83.96 ms | 76.36 ms |
+| ICU | 62.08 ms | 57.76 ms | 60.51 ms | 60.98 ms |
+| TrueType | 52.92 ms | 46.93 ms | 49.02 ms | 48.72 ms |
+
+### Additional timing check on eight inputs
+
+To check whether the timing changes held up, we repeated the eight inputs in a separate [12-round comparison](docs/prediction-focus.csv), rotating the order of the three configurations. Each entry is the median of the round totals for that file type. The two rightmost columns count rounds in which Hybrid 1.8.11 took less time than each comparison build. These 288 additional archives matched the corresponding archive digests from the main comparison. All 288 restored files matched the originals by SHA-256. We kept these timings and counts separate from the main tables.
+
+| Input | Operation | Hybrid 1.8.10 | Hybrid 1.8.11 | Fast 1.8.11 | Faster than 1.8.10 | Faster than Fast |
+|---|---|---:|---:|---:|---:|---:|
+| JPEG | Pack | 97.08 ms | 91.97 ms | 52.98 ms | 9/12 | 0/12 |
+| JPEG | Extract | 84.84 ms | 76.78 ms | 46.82 ms | 12/12 | 0/12 |
+| ICU | Pack | 58.36 ms | 57.45 ms | 49.93 ms | 9/12 | 0/12 |
+| ICU | Extract | 62.19 ms | 64.06 ms | 61.16 ms | 2/12 | 3/12 |
+| TrueType | Pack | 55.40 ms | 49.41 ms | 45.40 ms | 11/12 | 1/12 |
+| TrueType | Extract | 49.87 ms | 49.14 ms | 53.38 ms | 6/12 | 11/12 |
+
+### Isolating ICU compression time
+
+We ran the ICU resource codec separately on the same input for [48 rounds](docs/prediction-icu.csv), twice in every order of the four configurations. The alternate used a different Brotli search setting. We selected the smaller payload. Both Hybrid candidates used ten workers. Each median excludes launcher startup, file operations and the external checksum comparison. CPU time sums the work of all threads. The new encoder reduced elapsed packing time by using more CPU time. It had a slightly higher median decoding time in this test. We verified every restored output against the input SHA-256. The three named NOP configurations produced exactly the payloads measured by the corresponding command-line runs.
+
+| Codec | Workers | Payload (bytes) | Pack (ms) | Extract (ms) | Pack CPU (ms) |
+|---|---:|---:|---:|---:|---:|
+| Fast | 6 | 11,819,321 | 23.72 | 15.52 | 117.98 |
+| Hybrid 1.8.10 | 8 | 9,864,674 | 30.73 | 17.01 | 212.67 |
+| Hybrid 1.8.11 | 10 | 9,811,718 | 29.48 | 17.36 | 237.17 |
+| Alternate | 10 | 9,863,481 | 28.89 | 17.37 | 226.27 |
+
+### Compression and extraction by file type
+
+Each time below sums the individual median times for the group, including a separate CLI launch for each input. For Fast and Hybrid this uses nine rounds, and for Maximum it uses three. The folder test uses a single launch per operation.
+
+| Input | Fast pack | Hybrid pack | Fast extract | Hybrid extract |
+|---|---:|---:|---:|---:|
+| JPEG | 52.53 ms | 91.31 ms | 47.46 ms | 75.25 ms |
+| ICU | 49.78 ms | 57.64 ms | 61.23 ms | 61.57 ms |
+| TrueType | 44.68 ms | 47.88 ms | 54.74 ms | 48.07 ms |
+
+| Input | Hybrid pack | Maximum pack | Hybrid extract | Maximum extract | Extra bytes saved by Maximum |
+|---|---:|---:|---:|---:|---:|
+| JPEG | 91.31 ms | 830.59 ms | 75.25 ms | 303.58 ms | 1,480,027 |
+| ICU | 57.64 ms | 1,134.17 ms | 61.57 ms | 402.97 ms | 1,481,475 |
+| TrueType | 47.88 ms | 898.76 ms | 48.07 ms | 165.81 ms | 668,974 |
+
+### 171 files in one folder
+
+The folder contained 105,234,120 bytes in 28 directories. Hybrid beat Fast on packing time in 0 of 51 rounds and on extraction time in 10 of 51. Against TAR + Zstandard -3 the counts were 1 and 48, respectively.
+
+| Configuration | Rounds | Bytes | Pack (s) | Extract (s) | Test (s) |
+|---|---:|---:|---:|---:|---:|
+| NOP Hybrid | 51 | 57,692,599 | 0.1380 | 0.1309 | 0.1432 |
+| Previous Hybrid | 3 | 58,589,562 | 0.1364 | 0.1382 | 0.1463 |
+| NOP Fast | 51 | 64,599,958 | **0.0924** | **0.1216** | **0.1269** |
+| NOP Maximum | 3 | **53,422,428** | 2.5417 | 0.8678 | 0.7448 |
+| TAR + Zstandard -3 | 51 | 67,205,027 | 0.1077 | 0.1472 | 0.1357 |
+
+### Folder timing ranges and memory
+
+For individual inputs of 512 KiB or more on the native path, the macOS launcher hashes the data on a separate queue. This lets the codec schedule its own parallel work. It waits for the digest before completing the archive.
+
+The macOS launcher can reserve up to 88 MiB of decoded data for lookahead during extraction. This limit covers only the lookahead buffer. The last two columns report the median of each round's sampled peak resident memory across the process tree. We sampled every 8 ms, so brief spikes may be missed. Time ranges show the minimum and maximum across the same rounds as the folder table.
+
+| Configuration | Pack range (ms) | Extract range (ms) | Pack peak (MiB) | Extract peak (MiB) |
+|---|---:|---:|---:|---:|
+| Hybrid 1.8.11 | 130.4–193.0 | 116.6–180.9 | 316.0 | 178.1 |
+| Hybrid 1.8.10 | 132.7–166.2 | 130.3–144.2 | 310.4 | 177.3 |
+| Fast | 86.0–119.2 | 111.2–246.2 | 298.4 | 194.0 |
+| Maximum | 2,508.2–3,905.3 | 846.6–998.1 | 778.0 | 512.6 |
+| TAR + Zstandard -3 | 97.6–208.8 | 139.4–193.9 | 146.2 | 9.1 |
+
+### 27 real inputs
+
+We packed the same files as 27 separate inputs. Compared with Fast, Hybrid used 11.97% more time to pack and 7.16% more time to extract. Hybrid beat Fast on packing time in 0 of 9 rounds and on extraction time in 0 of 9. Against TAR + Zstandard -3 the counts were 8 and 9, respectively. Across individual inputs, Hybrid beat TAR + Zstandard -3 on archive size for 23 of 27, median packing time for 18 and median extraction time for 22.
+
+| Configuration | Rounds | Bytes | Pack (s) | Extract (s) | Test (s) |
+|---|---:|---:|---:|---:|---:|
+| NOP Hybrid | 9 | 57,690,998 | 0.3875 | 0.3676 | 1.4213 |
+| Previous Hybrid | 3 | 58,587,961 | 0.4099 | 0.3725 | 1.4664 |
+| NOP Fast | 9 | 64,598,357 | **0.3461** | **0.3431** | 1.3513 |
+| NOP Maximum | 3 | **53,422,875** | 5.5336 | 1.4840 | 2.3258 |
+| TAR + Zstandard -3 | 9 | 67,189,136 | 0.4071 | 0.4165 | **0.6167** |
+
+### 28 inputs including 40,000 generated CSV files
+
+This set contained 40,171 files and 105,699,720 bytes. Compared with Fast, Hybrid used 9.62% more time to pack and 0.33% less time to extract. Hybrid beat Fast on packing time in 0 of 3 rounds and on extraction time in 1 of 3. Against TAR + Zstandard -3 the counts were 3 and 3, respectively. With only three rounds, small timing differences may reflect system load.
+
+| Configuration | Rounds | Bytes | Pack (s) | Extract (s) | Test (s) |
+|---|---:|---:|---:|---:|---:|
+| NOP Hybrid | 3 | 57,700,527 | 1.1529 | **1.8433** | 1.5629 |
+| Previous Hybrid | 3 | 58,597,490 | 1.2441 | 1.9260 | 1.6174 |
+| NOP Fast | 3 | 64,622,797 | **1.0518** | 1.8493 | 1.4854 |
+| NOP Maximum | 3 | **53,432,404** | 6.2666 | 2.9800 | 2.4676 |
+| TAR + Zstandard -3 | 3 | 67,436,369 | 1.9121 | 3.6514 | **0.8260** |
+
+For case 21 alone, Hybrid used 9,529 bytes and Fast used 24,440. The table below shows the time variation for this generated folder. These runs are already included in the 28-input totals.
+
+| Round | Hybrid pack | Fast pack | Hybrid extract | Fast extract |
+|---|---:|---:|---:|---:|
+| 1 | 0.7961 s | 0.7580 s | 1.5923 s | 1.5925 s |
+| 2 | 0.7485 s | 0.7028 s | 1.4746 s | 1.5063 s |
+| 3 | 0.7642 s | 0.6832 s | 1.4762 s | 1.4702 s |
+
+### Both Hybrid builds in the same rounds
+
+Three of the original folder rounds included 1.8.10. This table uses folder medians from those same three rounds for all configurations shown.
+
+| Build | Pack (ms) | Extract (ms) |
+|---|---:|---:|
+| Previous Hybrid | 136.36 | 138.16 |
+| Hybrid | 144.54 | 133.65 |
+| Fast | 111.08 | 118.71 |
+
+### Additional folder comparison
+
+We ran another [18 folder rounds](docs/prediction-folder.csv) to check the comparison with the previous development build. Each mode ran first, second and third six times. Compared with Hybrid 1.8.10, Hybrid 1.8.11 packed faster in 9 of 18 rounds and extracted faster in 14 of 18 rounds. All 54 archives matched their corresponding main-run SHA-256 digests. All 9,234 file comparisons passed. These medians and counts are separate from the main results.
+
+| Mode | Pack (ms) | Extract (ms) |
+|---|---:|---:|
+| Hybrid 1.8.10 | 135.48 | 142.25 |
+| Hybrid 1.8.11 | 134.49 | 135.34 |
+| Fast 1.8.11 | 91.34 | 120.13 |
+
+### Test conditions and integrity checks
+
+We ran local builds on an Apple M4 with 10 CPU cores, 16 GiB of memory and macOS 27.2. The native macOS launcher and optional codecs can change the timings and archive sizes compared with the Python CLI. This table shows the one-minute system load average at the start and end of each series.
+
+| Series | Start | End |
+|---|---:|---:|
+| Full set | 5.53 | 6.69 |
+| Additional folder rounds | 6.69 | 6.47 |
+| Additional real inputs | 6.47 | 6.34 |
+
+- We used `nop c INPUT -o ARCHIVE -m hybrid --no-progress`, substituting `fast` or `max` for the other modes. The reference piped USTAR into `zstd -3 -T0`. We timed each command from launch to exit. The test column measures archive verification separately from extraction.
+- We rotated all five configurations across three complete rounds, followed by 48 additional folder rounds and six additional real-input rounds with Fast, Hybrid and TAR + Zstandard -3. The workload tables show medians of round totals. The 27-input series reuses the first three complete rounds with case 21, the generated CSV directory, excluded.
+- Across **1,065 archives**, all **632,832 restored-file comparisons** matched by path, size and SHA-256. Hybrid 1.8.11 accounted for 130,260 comparisons. We included repeated trials and counted each extraction once. All directory lists matched. The 261 Fast, Maximum and previous Hybrid archives in the three complete rounds also matched the archive SHA-256 digests from the earlier run.
+- Outside the timed series, the public source CLI restored the full folder. All 171 SHA-256 digests and 28 directories matched the pinned inventory.
+- Outside the timed series, the development CLI restored the full folder. All 171 SHA-256 digests and 28 directories matched the pinned inventory.
+- Outside the timed runs, a separate decoder read all six JPEGs and the ICU data. The portable Python reader restored the TrueType font. All eight SHA-256 digests matched the source files.
+- For the eight files we also tested indexed extraction, reading previous Hybrid archives and restoring new archives from the public CLI with the native macOS build. All three checks matched the original SHA-256 values.
+- The 1.8.10 development CLI restored a separate JPEG test fixture packed with `--compatible`.
+- Of 3,025 altered or truncated inputs, the JPEG reader rejected 3,019 during decoding. Archive tests and extraction rejected the other 6 after a checksum mismatch.
+- The trial and round CSV files label the earlier build `prior-hybrid`. The development build uses `candidate-fast`, `candidate-hybrid` and `candidate-max`. The reference is `tar-zstd3`. Raw times are in nanoseconds.
 
 ## Hybrid entropy comparison
 

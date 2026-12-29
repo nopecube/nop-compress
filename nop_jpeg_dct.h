@@ -250,9 +250,10 @@ struct Reader {
 // NJD2 sends the number of AC codes before the block. An end-of-block
 // symbol is implicit unless the last coefficient fills position 63.
 namespace counted {
-constexpr unsigned kModels = 102;
+constexpr unsigned kOldModels = 102;
+constexpr unsigned kDc = 36, kAc = 48, kModels = kAc + 2 * 13 * 6;
 constexpr uint64_t kFloor = uint64_t(1) << 24;
-constexpr unsigned kShift = 56 - kScale;
+constexpr unsigned kNewScale = 10, kShift = 56 - kNewScale;
 inline unsigned count_context(unsigned c, unsigned prev, unsigned dc) {
   unsigned bin =
       (prev > 0) + (prev > 2) + (prev > 5) + (prev > 10) + (prev > 20);
@@ -273,16 +274,91 @@ inline unsigned coeff_context(unsigned c, unsigned pos, unsigned left) {
   }();
   return by_pos[pos] + 36 * (c != 0) + by_left[left];
 }
-struct Range2 {
+// NJD3 keeps the scan in the coefficient domain. The horizontal AC
+// coefficient approximates the slope at a block boundary. Its two sides
+// predict the next DC difference. Work only with signed integers, with
+// division toward zero, so no DCT rounding or quantizer details are needed.
+inline int unpack_value(unsigned width, unsigned amp) {
+  int limit = 1 << width;
+  return int(amp) - (int(amp * 2) < limit ? limit - 1 : 0);
+}
+inline unsigned category(int value) {
+  unsigned m = unsigned(value < 0 ? -value : value);
+#if defined(__GNUC__) || defined(__clang__)
+  return m ? 32u - unsigned(__builtin_clz(m)) : 0;
+#else
+  unsigned n = 0;
+  for (; m; m >>= 1)
+    ++n;
+  return n;
+#endif
+}
+inline unsigned additional(int value, unsigned width) {
+  return unsigned(value + (value < 0 ? (1 << width) - 1 : 0));
+}
+inline unsigned bucket(unsigned n) {
+  static constexpr auto tab = [] {
+    std::array<uint8_t, 64> t{};
+    for (unsigned i = 0; i < 64; ++i)
+      t[i] = (i > 0) + (i > 2) + (i > 5) + (i > 10) + (i > 20);
+    return t;
+  }();
+  return tab[n];
+}
+inline unsigned spectral(unsigned c, unsigned pos, unsigned left) {
+  static constexpr auto band = [] {
+    std::array<uint8_t, 64> tab{};
+    for (unsigned i = 0; i < 64; ++i)
+      tab[i] = kAc + 6 * ((i > 1) + (i > 2) + (i > 3) + (i > 4) +
+                         (i > 5) + (i > 6) + (i > 9) + (i > 12) +
+                         (i > 17) + (i > 22) + (i > 30) + (i > 42));
+    return tab;
+  }();
+  static constexpr auto tail = [] {
+    std::array<uint8_t, 64> tab{};
+    for (unsigned i = 0; i < 64; ++i)
+      tab[i] = (i >= 2) + (i >= 4) + (i >= 8) + (i >= 16) + (i >= 32);
+    return tab;
+  }();
+  return band[pos] + 78 * (c != 0) + tail[left];
+}
+
+struct Predictor {
+  // At most 8192 MCUs across, at most 10 blocks per MCU. The ring
+  // follows scan order and starts empty at every packet boundary.
+  std::array<uint8_t, 8192 * 10> counts{};
+  unsigned cursor = 0, last[4]{}, width[4]{};
+  int slope[4]{};
+  unsigned next(const Scan &scan, unsigned c, unsigned prev) {
+    if (cursor == scan.cols * scan.blocks)
+      cursor = 0;
+    unsigned mean = (prev + counts[cursor] + 1) / 2;
+    return (c ? 42 : 36) + bucket(c ? (mean + last[c - 1]) / 2 : mean);
+  }
+  unsigned dc(unsigned c, unsigned n) {
+    counts[cursor++] = uint8_t(n);
+    last[c] = n;
+    return 18 * (c != 0) + bucket(n) * 3 + (width[c] > 1) + (width[c] > 4);
+  }
+  int offset(unsigned c, unsigned s, unsigned amp) {
+    int x = s < 16 ? unpack_value(s, amp) : 0;
+    int result = 3 * (slope[c] + x) / 2;
+    slope[c] = x;
+    return result;
+  }
+};
+struct Range3 {
   uint16_t freq, start;
   unsigned width;
 };
-struct Writer2 {
+struct Writer3 {
+  static constexpr unsigned kScale = kNewScale, kTotal = 1u << kScale;
+  Predictor predictor;
   unsigned counts[kModels][256]{};
-  Range2 ranges[kModels][256];
+  Range3 ranges[kModels][256];
   std::unique_ptr<Event[]> tokens;
   size_t length = 0, capacity;
-  explicit Writer2(size_t n) : tokens(new Event[2 * n]), capacity(2 * n) {}
+  explicit Writer3(size_t n) : tokens(new Event[2 * n]), capacity(2 * n) {}
 
   int get(Bits &b, const Huffman &h, unsigned ctx) {
     int s = b.symbol(h);
@@ -294,11 +370,9 @@ struct Writer2 {
     return s;
   }
   bool block(Bits &b, const Scan &scan, unsigned c, unsigned &prev) {
-    unsigned dc = dc_context(c, prev);
-    int d = get(b, scan.tables[0][scan.dc[c]], dc);
+    int d = get(b, scan.tables[0][scan.dc[c]], 0);
     if (d < 0 || d > 11 || length == capacity)
       return false;
-    ++counts[dc][d];
     size_t index = length++;
     const auto &h = scan.tables[1][scan.ac[c]];
     for (unsigned j = 1; j < 64; ++j) {
@@ -313,13 +387,23 @@ struct Writer2 {
       if (j >= 64)
         return false;
     }
-    unsigned context = count_context(c, prev, d);
+    unsigned context = predictor.next(scan, c, prev);
     prev = unsigned(length - index - 1);
-    tokens[index] = Event{uint8_t(prev), uint8_t(context), 0};
+    unsigned dc = predictor.dc(c, prev);
+    int delta = unpack_value(d, tokens[index - 1].amplitude);
+    const Event first = prev ? tokens[index + 1] : Event{};
+    // The absolute residual is at most 2047 + 3 * 1023 = 5116.
+    int value = delta + predictor.offset(c, first.symbol, first.amplitude);
+    unsigned width = category(value);
+    predictor.width[c] = width;
+    tokens[index - 1] = Event{uint8_t(prev), uint8_t(context), 0};
+    tokens[index] = Event{uint8_t(width), uint8_t(dc),
+                          uint16_t(additional(value, width))};
     ++counts[context][prev];
+    ++counts[dc][width];
     for (size_t i = index + 1; i < length; ++i) {
       Event &e = tokens[i];
-      e.context = uint8_t(coeff_context(c, e.context, unsigned(length - i)));
+      e.context = uint8_t(spectral(c, e.context, unsigned(length - i)));
       ++counts[e.context][e.symbol];
     }
     return true;
@@ -345,17 +429,18 @@ struct Writer2 {
             unsigned((uint64_t(sum) * kTotal + (total >> 1)) / total),
             start + 1, kTotal - active + seen);
         unsigned f = end - start;
-        unsigned width = ctx >= 6 && ctx < 30 ? 0 : s & 15;
-        ranges[ctx][s] = Range2{uint16_t(f), uint16_t(start), width};
+        unsigned width = ctx >= kDc && ctx < kAc ? 0 : s & 15;
+        ranges[ctx][s] = Range3{uint16_t(f), uint16_t(start), width};
         unsigned gap = s - next;
-        out.push_back(
-            uint8_t((std::min(15u, gap) << 4) | std::min(15u, f - 1)));
-        if (gap >= 15)
+        // A three-bit symbol gap shares a byte with the frequency.
+        // Codes 28..31 carry the top two bits of a ten-bit count.
+        unsigned y = f - 1;
+        unsigned tag = y < 28 ? y : 28 + (y >> 8);
+        out.push_back(uint8_t((std::min(7u, gap) << 5) | tag));
+        if (gap >= 7)
           out.push_back(uint8_t(gap));
-        if (f >= 16) {
-          out.push_back(uint8_t(f));
-          out.push_back(uint8_t(f >> 8));
-        }
+        if (y >= 28)
+          out.push_back(uint8_t(y));
         next = s + 1;
         start = end;
       }
@@ -363,11 +448,11 @@ struct Writer2 {
   }
   bool encode(Bytes &out, size_t budget) {
     model(out);
-    if (out.size() + 16 >= budget)
+    if (out.size() + 32 >= budget)
       return false;
     std::unique_ptr<uint32_t[]> buf(new uint32_t[budget / 4]);
     size_t cursor = budget / 4;
-    uint64_t states[2] = {kFloor, kFloor};
+    uint64_t states[4] = {kFloor, kFloor, kFloor, kFloor};
     // Spill before adding the bypass bits. The frequency-dependent
     // threshold keeps the combined event in [2^24, 2^56) with at most
     // one 32-bit transfer, even for the widest DC category.
@@ -386,14 +471,15 @@ struct Writer2 {
       states[lane] = (q << kScale) + x - q * r.freq + r.start;
       return true;
     };
-    if ((length & 1) && !push(0))
-      return false;
-    while (length)
-      if (!push(1) || !push(0))
+    while (length & 3)
+      if (!push((length - 1) & 3))
         return false;
-    if (out.size() + 16 + (budget / 4 - cursor) * 4 >= budget)
+    while (length)
+      if (!push(3) || !push(2) || !push(1) || !push(0))
+        return false;
+    if (out.size() + 32 + (budget / 4 - cursor) * 4 >= budget)
       return false;
-    out.reserve(out.size() + 16 + (budget / 4 - cursor) * 4);
+    out.reserve(out.size() + 32 + (budget / 4 - cursor) * 4);
     for (auto x : states) {
       push_word(out, uint32_t(x));
       push_word(out, uint32_t(x >> 32));
@@ -404,10 +490,14 @@ struct Writer2 {
   }
 };
 
-struct Reader2 {
+template <bool Predicted> struct CountedReader {
+  static constexpr unsigned kScale = Predicted ? kNewScale : dct::kScale;
+  static constexpr unsigned kTotal = 1u << kScale;
+  static constexpr unsigned kModels = Predicted ? counted::kModels : kOldModels;
+  Predictor predictor;
   std::unique_ptr<Entry[]> entries{new Entry[kModels * kTotal]};
   bool active[kModels]{};
-  uint64_t states[2]{};
+  uint64_t states[Predicted ? 4 : 2]{};
   unsigned which = 0;
   const uint8_t *p, *end;
   bool init(const uint8_t *src, size_t n) {
@@ -423,13 +513,24 @@ struct Reader2 {
       for (unsigned i = 0; i < count; ++i) {
         if (p == end)
           return false;
-        unsigned row = *p++, gap = row >> 4, f = 1 + (row & 15);
-        if (gap == 15) {
-          if (p == end || *p < 15)
+        constexpr unsigned shift = Predicted ? 5 : 4;
+        constexpr unsigned escape = Predicted ? 7 : 15;
+        unsigned row = *p++, gap = row >> shift;
+        unsigned tag = row & ((1u << shift) - 1), f = 1 + tag;
+        if (gap == escape) {
+          if (p == end || *p < escape)
             return false;
           gap = *p++;
         }
-        if (f == 16) {
+        if constexpr (Predicted) {
+          if (tag >= 28) {
+            if (p == end)
+              return false;
+            f = 1 + (tag - 28) * 256 + *p++;
+            if (f <= 28)
+              return false;
+          }
+        } else if (f == 16) {
           if (end - p < 2)
             return false;
           f = p[0] + 256u * p[1];
@@ -440,8 +541,8 @@ struct Reader2 {
         unsigned s = next + gap;
         if (s > 255 || total + f > kTotal)
           return false;
-        if (ctx < 6    ? s > 11
-            : ctx < 30 ? s > 63
+        if (ctx < (Predicted ? kDc : 6) ? s > (Predicted ? 13 : 11)
+            : ctx < (Predicted ? kAc : 30) ? s > 63
                        : ((s & 15) > 10 || (!(s & 15) && s != 240)))
           return false;
         next = s + 1;
@@ -454,7 +555,7 @@ struct Reader2 {
         return false;
       active[ctx] = true;
     }
-    if (end - p < 16 || ((end - p) & 3))
+    if (end - p < (Predicted ? 32 : 16) || ((end - p) & 3))
       return false;
     for (auto &x : states) {
       x = word(p) | (uint64_t(word(p + 4)) << 32);
@@ -468,7 +569,7 @@ struct Reader2 {
     if (!active[ctx])
       return -1;
     uint64_t &x = states[which];
-    which ^= 1;
+    which = (which + 1) & (Predicted ? 3u : 1u);
     unsigned v = entries[ctx * kTotal + (x & (kTotal - 1))].packed;
     x = (x >> kScale) * (1 + ((v >> 8) & (kTotal - 1))) + (v >> 20);
     if constexpr (!Count) {
@@ -486,10 +587,48 @@ struct Reader2 {
     return int(v & 255);
   }
   bool done() const {
-    return p == end && states[0] == kFloor && states[1] == kFloor;
+    for (auto v : states)
+      if (v != kFloor)
+        return false;
+    return p == end;
   }
   bool block(Emit &emit, const Scan &scan, const Codes &codes, unsigned c,
              unsigned &prev) {
+    if constexpr (Predicted) {
+      unsigned amp = 0, first_amp = 0;
+      int n = read<true>(predictor.next(scan, c, prev), amp);
+      if (n < 0)
+        return false;
+      prev = unsigned(n);
+      int width = read<false>(predictor.dc(c, prev), amp);
+      if (width < 0)
+        return false;
+      predictor.width[c] = unsigned(width);
+      int first = n ? read<false>(spectral(c, 1, prev), first_amp) : 0;
+      if (first < 0)
+        return false;
+      int delta = unpack_value(width, amp) -
+                  predictor.offset(c, first, first_amp);
+      unsigned d = category(delta);
+      if (d > 11 || !emit.symbol(codes.lookup[0][scan.dc[c]][d], d,
+                                 additional(delta, d)))
+        return false;
+      auto *h = codes.lookup[1][scan.ac[c]];
+      if (!emit.symbol(h[first], first & 15, first_amp))
+        return false;
+      if (!n)
+        return true;
+      unsigned pos = 2 + (first >> 4);
+      for (unsigned left = prev - 1; left; --left) {
+        if (pos >= 64)
+          return false;
+        int s = read<false>(spectral(c, pos, left), amp);
+        if (s < 0 || !emit.symbol(h[s], s & 15, amp))
+          return false;
+        pos += 1 + (s >> 4);
+      }
+      return pos == 64 || (pos < 64 && emit.symbol(h[0], 0, 0));
+    }
     unsigned amp = 0;
     int d = read<false>(dc_context(c, prev), amp);
     if (d < 0 || !emit.symbol(codes.lookup[0][scan.dc[c]][d], d, amp))
@@ -525,7 +664,7 @@ struct Packet {
 // first bit, with no resynchronization inside the real encoder.
 bool pack_packet(const Scan &scan, Packet &part, bool final) {
   Bits bits{part.data, part.data, part.data + part.raw};
-  auto writer = std::make_unique<counted::Writer2>(part.raw);
+  auto writer = std::make_unique<counted::Writer3>(part.raw);
   unsigned activity[4]{};
   const unsigned total = scan.rows * scan.cols;
   unsigned limit = part.units ? part.units : total;
@@ -746,7 +885,7 @@ extern "C" int nr_encode_dct(const uint8_t *data, size_t size, size_t limit,
                                     n, bpr, false, packets))
         return 0;
     }
-    Bytes hdr{'N', 'J', 'D', '2'};
+    Bytes hdr{'N', 'J', 'D', '3'};
     push_word(hdr, pos[1]);
     push_word(hdr, uint32_t(size - end));
     size_t total = size_t(pos[1]) + (size - end);
@@ -794,9 +933,10 @@ extern "C" int nr_decode_dct(const uint8_t *src, size_t n, size_t expected,
   if (!src || !out || !length || n < hdr || n >= expected ||
       expected < (256u << 10) || expected > dct::kImage ||
       peak < expected + dct::kWorkspace ||
-      (memcmp(src, "NJD1", 4) && memcmp(src, "NJD2", 4)))
+      (memcmp(src, "NJD1", 4) && memcmp(src, "NJD2", 4) &&
+       memcmp(src, "NJD3", 4)))
     return 0;
-  const bool counted = src[3] == '2';
+  const bool counted = src[3] != '1';
   try {
     size_t head = word(src + 4), tail = word(src + 8);
     if (head > kMaxHeader || tail > kMaxTail || head + tail > n - hdr ||
@@ -848,10 +988,14 @@ extern "C" int nr_decode_dct(const uint8_t *src, size_t n, size_t expected,
       p += part.raw;
     }
     if (!dct::schedule(packets.size(), packets.size(), [&](size_t i) {
-          return counted
-                     ? dct::unpack_packet<dct::counted::Reader2>(scan, codes,
-                                                                 packets[i])
-                     : dct::unpack_packet<dct::Reader>(scan, codes, packets[i]);
+          using namespace dct;
+          if (!counted)
+            return unpack_packet<Reader>(scan, codes, packets[i]);
+          if (src[3] == '3')
+            return unpack_packet<dct::counted::CountedReader<true>>(
+                scan, codes, packets[i]);
+          return unpack_packet<dct::counted::CountedReader<false>>(
+              scan, codes, packets[i]);
         }))
       return 0;
     *p++ = 255;

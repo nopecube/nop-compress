@@ -232,7 +232,9 @@ void choose_layout(const uint8_t *src, Region &row) {
         (!memcmp(p + 12, "Brk ", 4) || !memcmp(p + 12, "unam", 4));
     // Keep ResB header and key bytes in order within each half.
     const bool resource_keys = row.group == 1 && row.section == 0;
-    row.layout = byte_trie || byte_table || resource_keys ? 1 : 2;
+    // Let short dictionary tries share page buckets with nearby tables.
+    // Keep longer opaque byte streams contiguous.
+    row.layout = (byte_trie && row.length >= (1u << 20)) || byte_table || resource_keys ? 1 : 2;
 }
 
 struct Chunk {
@@ -414,7 +416,9 @@ bool arrange(const std::vector<Region> &rows, const Counts &counts,
                                 c.quick = 4;
                                 c.priority = 4 * c.length;
                             } else if (c.converter_window == 20)
-                                c.priority = 2 * c.length;
+                                c.priority = 5 * c.length;
+                            else if (c.converter_window == 21)
+                                c.priority = 0;
                             else if (c.quick == 2 || (!plane && effort == Effort::Quick))
                                 c.priority = c.length;
                         }
@@ -486,7 +490,7 @@ bool parallel(std::vector<Job> &chunks, unsigned workers, Fn run) {
             }
         } catch (...) { ok.store(false); }
     };
-    size_t limit = std::min<size_t>({workers, 8, chunks.size()});
+    const size_t limit = std::min<size_t>(workers, chunks.size());
 #if defined(__APPLE__)
     // Reuse the system pool between the plane permutation and entropy jobs.
     using Work = decltype(work);
@@ -527,35 +531,41 @@ bool expand(const Chunk &c, uint8_t *dst) {
 static size_t encode_planes(const uint8_t *src, size_t size, uint8_t *dst, unsigned workers, Effort effort) {
     const bool fast = effort != Effort::Standard;
     if (!src || !dst || size < kMin || size > kMax || size % 16 || !workers) return 0;
+    // Additional independent planes can run together on wider CPUs.
+    // Never exceed the caller's budget. Decoding remains capped at eight.
+    workers = std::min(workers, effort == Effort::Hybrid ? 10u : 8u);
     try {
         Counts counts{};
         std::vector<Region> rows;
         if (!classify(src, size, rows, counts, fast, effort == Effort::Hybrid)) return 0;
         std::vector<Chunk> chunks;
         std::unique_ptr<uint8_t[]> planes(new uint8_t[size]);
-        size_t dictionary_bytes = 0;
         if (effort == Effort::Hybrid) {
-            for (auto &row : rows) {
-                choose_layout(src, row);
-                if (row.group == 2) dictionary_bytes += row.length;
-            }
+            for (auto &row : rows) choose_layout(src, row);
         }
         if (!arrange<true>(rows, counts, src, planes.get(), &chunks, workers, effort)) return 0;
+        // Estimate each plane's match work before scheduling. Resource
+        // bytes with few adjacent repeats are more expensive to compress.
+        if (effort == Effort::Hybrid) {
+            for (auto &c : chunks) {
+                if (c.length < (1u << 20) || c.converter_window || c.quick == 4 ||
+                    (c.quick == 1 && !c.sample_high)) continue;
+                const size_t repeats = matching_pairs(planes.get() + c.offset, c.length);
+                if (c.sample_high) {
+                    if (repeats >= kSamplePairs * 3 / 4) c.quick = 2;
+                    else if (repeats >= kSamplePairs / 2) c.quick = 3;
+                }
+                if (c.quick > 1)
+                    c.priority = (kSamplePairs - repeats) * c.length / (kSamplePairs / 4);
+            }
+        }
         if (!parallel(chunks, workers, [&](Chunk &c) {
             c.encoded.reset(new uint8_t[c.length]);
             size_t stored = c.length;
             c.bytes = planes.get() + c.offset;
-            if (c.sample_high) {
-                // On mixed-script data, spend the extra search time on
-                // a large dictionary's low plane when one is available.
-                const size_t matches = matching_pairs(c.bytes, c.length);
-                if (matches >= kSamplePairs * 3 / 4) c.quick = 2;
-                else if (matches >= kSamplePairs / 2 && dictionary_bytes < kLargeDictionary)
-                    c.quick = 3;
-            }
-            // Bound the quality-2 history to 1 MiB in Hybrid. Repetitive
-            // text high bytes use half that. Converters keep their own window.
-            int window = 22;
+            // Give mixed high bytes a deeper search over 256 KiB. Repetitive
+            // high bytes use a shorter search over twice that history.
+            int window = c.sample_high && c.quick == 3 ? 18 : 22;
             if (effort == Effort::Hybrid && c.quick == 2 && !c.converter_window)
                 window = c.sample_high ? 19 : 20;
             if (c.converter_window && matching_pairs(c.bytes, c.length) >= kSamplePairs / 8) {

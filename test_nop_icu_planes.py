@@ -245,17 +245,24 @@ class ResourcePlanes(unittest.TestCase):
         pattern = bytes(b for b in pages for _ in range(3))
         data[start+1:end:2] = (pattern * (1 + count // len(pattern)))[:count]
         hybrid = nop_repack._native.encode_stream_hybrid
-        # Move the Dict entry across the two-MiB search threshold.
-        for length in ((2 << 20) - 16, 2 << 20):
+        # Move a byte trie across the contiguous-layout and deep search
+        # thresholds. Worker count must not affect the selected layout.
+        for length in ((1 << 20) - 16, 1 << 20, (2 << 20) - 16, 2 << 20):
             with self.subTest(dictionary_bytes=length):
                 buf = bytearray(data)
                 offset = len(buf) - length
                 struct.pack_into("<I", buf, 40 + 2 * 8, offset - 32)
+                buf[offset:offset + 64] = bytes(64)
+                struct.pack_into("<H", buf, offset, 32)
                 buf[offset+2:offset+4] = b"\xda\x27"
                 buf[offset+12:offset+16] = b"Dict"
                 raw = bytes(buf)
                 result = hybrid(raw, 1)
-                self.assertEqual(result, hybrid(raw, 8))
+                layout = 1 if length >= 1 << 20 else 2
+                self.assertEqual(struct.unpack_from("<I", result, 24)[0],
+                                 (layout << 28) | offset)
+                for workers in (8, 10, 32):
+                    self.assertEqual(result, hybrid(raw, workers))
                 self.assertEqual(codec.decode(result, len(raw)), raw)
 
     @unittest.skipUnless(hasattr(nop_repack._native, "encode_stream_hybrid"),

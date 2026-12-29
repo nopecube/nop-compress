@@ -16,6 +16,7 @@ _LIMIT = 64 << 20
 _GROUPED = 1 << 31  # Stored in the glyph offset, outside its size range.
 _GROUPED_MIN = 1 << 20
 _PACKETS = 1 << 30
+_OPCODE_ANS = 1 << 29
 _PACKET_MIN = 2 << 20
 _PACKET_HEADER = struct.Struct("<5I")
 _LANES = 14
@@ -326,8 +327,63 @@ def encode(data, mode, workers):
     return frame if len(frame) < len(data) else None
 
 
+def _decode_opcodes(data, size):
+    """Decode four interleaved order-two rANS states, never executing glyph code."""
+    _bounds(len(data) >= 2)
+    count = int.from_bytes(data[:2], "little")
+    _bounds(count <= 256 and len(data) >= 2 + 2 * count)
+    extra = {}
+    p = 2
+    for index in range(count):
+        key = (data[p] << 8) | data[p + 1]
+        _bounds(key not in extra)
+        extra[key] = 256 + index
+        p += 2
+    models = []
+    for _ in range(256 + count):
+        _bounds(p + 2 <= len(data))
+        n = int.from_bytes(data[p:p+2], "little")
+        p += 2
+        _bounds(n <= 256 and p + 3 * n <= len(data))
+        table = []
+        last = -1
+        for _ in range(n):
+            c, freq = struct.unpack_from("<BH", data, p)
+            p += 3
+            _bounds(c > last and 0 < freq <= 1024 - len(table))
+            table.extend([(c, freq, len(table))] * freq)
+            last = c
+        _bounds(not n or len(table) == 1024)
+        models.append(table)
+    _bounds(p + 16 <= len(data) and (len(data) - p) % 2 == 0)
+    states = list(struct.unpack_from("<4I", data, p))
+    _bounds(min(states) >= 65536)
+    p += 16
+    keys = [0] * 4
+    result = bytearray(size)
+    starts = [j * (size // 4) + min(j, size % 4) for j in range(4)]
+    for i in range(size):
+        j = i & 3
+        key, x = keys[j], states[j]
+        table = models[extra.get(key, key & 255)]
+        _bounds(table)
+        c, freq, start = table[x & 1023]
+        result[starts[j] + i // 4] = c
+        keys[j] = ((key << 8) | c) & 65535
+        x = (x >> 10) * freq + (x & 1023) - start
+        if x < 65536:
+            _bounds(p + 2 <= len(data))
+            x = (x << 16) | data[p] | (data[p + 1] << 8)
+            p += 2
+        states[j] = x
+    _bounds(p == len(data) and states == [65536] * 4)
+    return result
+
+
 def _decode_lane(args):
     raw_size, method, payload = args
+    if method == _OPCODE_ANS:
+        return _decode_opcodes(payload, raw_size)
     if not raw_size:
         return b""
     if method == _BROTLI:
@@ -416,6 +472,10 @@ def decode(payload, size):
     g, gs, *lengths = _HEADER.unpack_from(payload)
     grouped = bool(g & _GROUPED)
     packets = bool(g & _PACKETS)
+    opcode_ans = bool(g & _OPCODE_ANS)
+    if opcode_ans:
+        _bounds(packets)
+        g &= ~_OPCODE_ANS
     if packets:
         _bounds(grouped)
         g &= ~_PACKETS
@@ -436,7 +496,11 @@ def decode(payload, size):
         _bounds((raw_size > 0 and stored > 0) or (not raw_size and not field))
         if packets and lane in (9, _HINT_VALUES_LANE):
             _bounds(raw_size >= _PACKET_MIN and stored > _PACKET_HEADER.size)
-            _bounds(method == _BROTLI or (lane == _HINT_VALUES_LANE and method == _BROTLI_XOR))
+            if lane == 9 and opcode_ans:
+                _bounds(method == 0)
+                method = _OPCODE_ANS
+            else:
+                _bounds(method == _BROTLI or (lane == _HINT_VALUES_LANE and method == _BROTLI_XOR))
             packet_sizes = _PACKET_HEADER.unpack_from(view, p)
             start = p + _PACKET_HEADER.size
             packet_starts.append(len(fields))

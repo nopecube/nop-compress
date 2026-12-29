@@ -65,7 +65,7 @@ def decode(payload: bytes, size: int) -> bytes:
         raise ValueError("JPEG decoder is unavailable")
     if not isinstance(payload, bytes) or len(payload) < len(BRUNSLI_PREFIX):
         raise ValueError("invalid JPEG payload")
-    if not payload.startswith((BRUNSLI_PREFIX, b"NJS1", b"NJS2", b"NJD1", b"NJD2")):
+    if not payload.startswith((BRUNSLI_PREFIX, b"NJS1", b"NJS2", b"NJD1", b"NJD2", b"NJD3")):
         raise ValueError("invalid JPEG signature")
     if len(payload) > MAX_PAYLOAD:
         raise ValueError("JPEG payload exceeds the configured limit")
