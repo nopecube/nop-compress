@@ -1,8 +1,10 @@
-[![NOP Compress by NOPECUBE LLC. A 171-file folder used 45.8% less space. Every file was restored byte for byte.](nop-cover.png)](https://nopecube.com/projects/nop-compress/)
+[![NOP Compress by NOPECUBE LLC. NOP 1.8.7 Balanced used 45.8% less space for a 171-file folder. Every file was restored byte for byte.](nop-cover.png)](https://nopecube.com/projects/nop-compress/)
 
-<p align="center"><a href="#downloads"><b>Downloads</b></a> &nbsp; · &nbsp; <a href="#source-code">Source code</a> &nbsp; · &nbsp; <a href="#first-archive">Quick start</a> &nbsp; · &nbsp; <a href="BENCHMARKS.md">Benchmark tables</a> &nbsp; · &nbsp; <a href="https://nopecube.com/projects/nop-compress/">Interactive charts</a></p>
+<p align="center"><a href="#downloads"><b>Downloads</b></a> &nbsp; · &nbsp; <a href="#source-code">Source code</a> &nbsp; · &nbsp; <a href="#first-archive">Quick start</a> &nbsp; · &nbsp; <a href="CHANGELOG.md">Source changes</a> &nbsp; · &nbsp; <a href="BENCHMARKS.md">Benchmark tables</a> &nbsp; · &nbsp; <a href="https://nopecube.com/projects/nop-compress/">Interactive charts</a></p>
 
-**NOP Compress for Windows is now free on [Microsoft Store](https://apps.microsoft.com/detail/9N37T48KN454)**, published by NOPECUBE LLC. GitHub beta packages remain available below.
+**[Get NOP Compress free on Microsoft Store](https://apps.microsoft.com/detail/9N37T48KN454)** for Windows. NOPECUBE LLC also provides [GitHub 1.8.7 Beta 1 downloads](#downloads) for Windows, macOS and Linux.
+
+**[Version 1.8.16](CHANGELOG.md) is available as development source.** Its Hybrid codec changes apply to builds from source. The Microsoft Store app and GitHub beta packages are separate distributions.
 
 **NOP Compress** packs files locally into a lossless `.nop` archive. Test it before sharing, then extract to a fresh folder. Use **Balanced** for daily work or **Maximum** when a smaller transfer matters more than time.
 
@@ -12,7 +14,7 @@ Developed by **NOPECUBE LLC**, a U.S. company. English is the primary language o
 
 ## Downloads
 
-**Windows** · [Get NOP Compress free on Microsoft Store ↗](https://apps.microsoft.com/detail/9N37T48KN454)
+**Windows** · [Get NOP Compress free on Microsoft Store ↗](https://apps.microsoft.com/detail/9N37T48KN454) · The beta certificate notice below applies only to the Windows files downloaded directly from GitHub.
 
 **GitHub beta packages**
 
@@ -26,9 +28,9 @@ Developed by **NOPECUBE LLC**, a U.S. company. English is the primary language o
 | Ubuntu 24.04 · x86-64 | [Command line ↗][x86] | [SHA-256][x86-sha] |
 | Ubuntu 24.04 · ARM64 | [Command line ↗][arm] | [SHA-256][arm-sha] |
 
-**Mac** · Signed by NOPECUBE LLC and notarized by Apple. Unzip the download and open **NOP.app**. Keep the NOP folder intact for the CLI.
+**GitHub macOS package** · Signed by NOPECUBE LLC and notarized by Apple. Unzip the download and open **NOP.app**. Keep the NOP folder intact for the CLI.
 
-**Windows** · Choose Setup for a per-user installation or extract the entire portable ZIP to a fresh folder. Keep **engine** beside **nop.exe** and **nop-cli.exe**. Open **nop.exe** for the desktop app.
+**GitHub Windows packages** · Choose Setup for a per-user installation or extract the entire portable ZIP to a fresh folder. Keep **engine** beside **nop.exe** and **nop-cli.exe**. Open **nop.exe** for the desktop app.
 
 > [!IMPORTANT]
 > The GitHub Windows Setup and portable launchers use our self-signed beta certificate. Windows can show an unknown publisher warning. Check the download’s [SHA-256][win-sha] before opening it. The certificate does not establish a publicly trusted publisher identity.
@@ -46,17 +48,18 @@ The NOP core, command-line interface, archive format specification, build helper
 | [Build instructions](BUILD.md) · [Archive tests](test_nop_archive.py) | Optional acceleration, encryption and the test suite |
 | [Third-party notices](THIRD_PARTY.md) | Upstream code, licenses and local changes |
 
-Run this example with CPython 3.12 in a fresh directory.
+Use CPython 3.12 in a fresh directory. Check the version before comparing results with the [source change log](CHANGELOG.md).
 
 ```sh
 git clone https://github.com/nopecube/nop-compress.git
 cd nop-compress
+python3 nop.py --version
 python3 nop.py compress FORMAT.md -o sample.nop --verify
 python3 nop.py test sample.nop
 python3 nop.py extract sample.nop -o restored.md
 ```
 
-Compare `restored.md` with `FORMAT.md`. See [BUILD.md](BUILD.md) for the full test command and optional dependencies.
+Compare `restored.md` with `FORMAT.md`. See the [source guide](BUILD.md#try-hybrid) for a folder example, instructions for sharing with older readers and optional dependencies.
 
 Copyright © NOPECUBE LLC. The GPL-covered materials come without any warranty, to the extent permitted by law. Third-party code retains its own licenses. The desktop interface, brand artwork, existing binary downloads and Microsoft Store package are outside this source release.
 
@@ -74,11 +77,13 @@ These are medians from 51 Fast and Hybrid folder rounds on one Mac with the nati
 
 ## NOP 1.8.7 downloads and benchmarks
 
+The charts below cover the [1.8.7 release measurements](BENCHMARKS.md#nop-187-release-measurements). For the current source build, see [Hybrid 1.8.16](BENCHMARKS.md#hybrid-reader-comparison).
+
 ### One folder, six archivers
 
 The same **105,234,120 bytes** went through all six configurations on an Apple M4. NOP Balanced produced the smallest archive. It packed the folder **2.89× as fast as RAR m3** while using **3.99 MB less**. TAR + Zstandard −3 finished first in both directions and used 10.16 MB more than NOP.
 
-[![Archive sizes, packing and extraction times. NOP Balanced produced 57.05 MB in 0.631 s and restored the folder in 0.267 s. TAR plus Zstandard was fastest at 0.111 s and 0.163 s.](nop-chart.png)](BENCHMARKS.md)
+[![Archive sizes, packing and extraction times. NOP Balanced produced 57.05 MB in 0.631 s and restored the folder in 0.267 s. TAR plus Zstandard was fastest at 0.111 s and 0.163 s.](nop-chart.png)](BENCHMARKS.md#one-folder-containing-171-files)
 
 In a separate run on the same folder, **Maximum** saved another 2.36 MB. Packing took 3.04 seconds and extraction took 1.02 seconds. For a quick handoff, Balanced kept most of the space savings.
 
@@ -86,15 +91,15 @@ In a separate run on the same folder, **Maximum** saved another 2.36 MB. Packing
 
 The same files packed separately tell a different story. NOP led on archive size for **10 of 27** inputs and on packing speed for **17 of 27**. Eight archives grew slightly. The JPEGs accounted for the overall size lead.
 
-[![Six JPEGs totaled 12.59 MB with NOP and 15.24 MB with TAR plus Zstandard. For the other 21 inputs, 7z led at 42.12 MB versus 44.46 MB for NOP.](nop-split.png)](BENCHMARKS.md)
+[![Six JPEGs totaled 12.59 MB with NOP and 15.24 MB with TAR plus Zstandard. For the other 21 inputs, 7z led at 42.12 MB versus 44.46 MB for NOP.](nop-split.png)](BENCHMARKS.md#the-same-files-in-27-separate-archives)
 
 In the expanded 28-input test, adding a generated set of 40,000 small CSV files changed the ranking again. NOP took 2.403 s to pack and 2.348 s to extract, the quickest totals in that workload.
 
-[Read all three comparisons](BENCHMARKS.md) · [Get the 186 measurement rows (CSV)](https://nopecube.com/assets/nop/measurements.csv)
+[Read all three comparisons](BENCHMARKS.md#nop-187-release-measurements) · [Get the 186 measurement rows (CSV)](https://nopecube.com/assets/nop/measurements.csv)
 
 ## Platform checks
 
-These are separate **packaged CLI** tests on 26 web assets (4,269,375 bytes). Times are medians of three launches per operation in milliseconds. We checked every restored path, byte count and SHA-256 hash after every run.
+These are separate **GitHub 1.8.7 packaged CLI** tests on 26 web assets (4,269,375 bytes). Times are medians of three launches per operation in milliseconds. We checked every restored path, byte count and SHA-256 hash after every run.
 
 | Test environment | Pack | Test | Extract | Files matched |
 |:--|--:|--:|--:|--:|
@@ -133,7 +138,7 @@ We opened the Mac archives on Windows, then sent newly created Windows archives 
 2. **Create and verify.** Use Balanced and enable verification. Run the integrity check again after moving the archive.
 3. **Restore separately.** Extract to a new folder. Keep your originals if you need permissions, extended attributes or a recovery copy.
 
-Open a terminal in the unpacked NOP directory. Replace `Project` with your input path. On Windows, replace `./nop` with `.\nop-cli.exe`.
+For the GitHub downloads, open a terminal in the unpacked NOP directory. Replace `Project` with your input path. On Windows, replace `./nop` with `.\nop-cli.exe`.
 
 ```sh
 ./nop c Project -o Project.nop -m balanced --verify

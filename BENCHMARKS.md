@@ -1,6 +1,10 @@
 # NOP Compress benchmarks
 
-[Hybrid readers](#hybrid-reader-comparison) · [Hybrid decoding](#hybrid-decode-comparison) · [Hybrid timing](#hybrid-timing-comparison) · [Hybrid JPEG and ICU](#hybrid-jpeg-and-icu-comparison) · [Hybrid pipeline](#hybrid-pipeline-comparison) · [Hybrid prediction](#hybrid-prediction-comparison) · [Hybrid entropy](#hybrid-entropy-comparison) · [Hybrid DCT](#hybrid-dct-comparison) · [Hybrid transforms](#hybrid-lossless-transforms) · [Hybrid resources](#hybrid-resource-comparison) · [Hybrid codecs](#hybrid-codec-comparison) · [Mixed data](#hybrid-on-mixed-data) · [Hybrid streams](#hybrid-stream-comparison) · [JPEG, ICU and TrueType](#jpeg-icu-and-truetype-on-macos) · [Hybrid on macOS](#hybrid-mode-on-macos) · [macOS CLI speed comparison](#macos-cli-speed-comparison) · [Source build comparison](#source-build-comparison) · [Source measurements (CSV)](docs/source-results.csv)
+**[1.8.16 source changes](CHANGELOG.md)** · [Current Hybrid comparison](#hybrid-reader-comparison) · [GitHub 1.8.7 package measurements](#nop-187-release-measurements) · [Downloads](README.md#downloads)
+
+The current source measurements use the development CLI on one Mac. The 1.8.7 tables cover an earlier release. The Microsoft Store app for Windows has its own distribution. Compare configurations run on the same inputs in the same series.
+
+**Earlier source tests** · [Hybrid decoding](#hybrid-decode-comparison) · [Hybrid timing](#hybrid-timing-comparison) · [Hybrid JPEG and ICU](#hybrid-jpeg-and-icu-comparison) · [Hybrid pipeline](#hybrid-pipeline-comparison) · [Hybrid prediction](#hybrid-prediction-comparison) · [Hybrid entropy](#hybrid-entropy-comparison) · [Hybrid DCT](#hybrid-dct-comparison) · [Hybrid transforms](#hybrid-lossless-transforms) · [Hybrid resources](#hybrid-resource-comparison) · [Hybrid codecs](#hybrid-codec-comparison) · [Mixed data](#hybrid-on-mixed-data) · [Hybrid streams](#hybrid-stream-comparison) · [JPEG, ICU and TrueType](#jpeg-icu-and-truetype-on-macos) · [Hybrid on macOS](#hybrid-mode-on-macos) · [macOS CLI speed comparison](#macos-cli-speed-comparison) · [Source build comparison](#source-build-comparison) · [Source measurements (CSV)](docs/source-results.csv)
 
 ## Hybrid reader comparison
 
