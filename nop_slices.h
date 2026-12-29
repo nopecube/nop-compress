@@ -68,7 +68,7 @@ typedef struct {
     size_t first, last, raw, packed;
     const uint8_t *src;
     uint8_t *dst;
-    int decode, success;
+    int decode, success, quality;
 } slice_task;
 
 static void *slice_work(void *context) {
@@ -97,7 +97,7 @@ static void *slice_work(void *context) {
         pos += gap;
     }
     if (pos == t->raw)
-        t->success = t->decode || BrotliEncoderCompress(6, 22, BROTLI_MODE_GENERIC,
+        t->success = t->decode || BrotliEncoderCompress(t->quality, 22, BROTLI_MODE_GENERIC,
                                                         pos, buf, &t->packed, t->dst);
 done:
     free(buf);
@@ -105,7 +105,7 @@ done:
 }
 
 static size_t slice_streams(const uint8_t *src, size_t stored, uint8_t *dst,
-                            size_t expected, int decode) {
+                            size_t expected, int decode, int quality) {
     slice_layout s;
     if (!layout(src, stored, expected, &s)) return 0;
     size_t header = s.table + 4;
@@ -117,10 +117,10 @@ static size_t slice_streams(const uint8_t *src, size_t stored, uint8_t *dst,
     /* Encoding uses disjoint fixed-capacity output windows. Move the second
        compressed region only after both tasks have finished. */
     slice_task a = {&s, 0, s.split, left, split, decode ? src+header : src,
-                    decode ? dst : dst+header, decode, 0};
+                    decode ? dst : dst+header, decode, 0, quality};
     slice_task b = {&s, s.split, s.count, right, stored-header-split,
                     decode ? src+header+split : src,
-                    decode ? dst : dst+header+split, decode, 0};
+                    decode ? dst : dst+header+split, decode, 0, quality};
 #if defined(__APPLE__) || defined(__linux__)
     pthread_t worker;
     int started = pthread_create(&worker, NULL, slice_work, &b) == 0;

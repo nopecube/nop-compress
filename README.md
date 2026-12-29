@@ -60,13 +60,13 @@ Compare `restored.md` with `FORMAT.md`. See [BUILD.md](BUILD.md) for the full te
 
 Copyright © NOPECUBE LLC. The GPL-covered materials come without any warranty, to the extent permitted by law. Third-party code retains its own licenses. The desktop interface, brand artwork, existing binary downloads and Microsoft Store package are outside this source release.
 
-## Compression in the latest source
+## Compression and speed
 
-On the same 171 files, **Maximum** reduced the folder from 105,234,120 to **53,422,428 bytes**. That saved 1,269,483 bytes over the previous Maximum encoder and 4,071,522 bytes over 7z LZMA2 -5. TAR + Zstandard -3 packed and extracted the folder fastest.
+**Fast** packed 171 files into 65,922,764 bytes in 0.1057 s and extracted them in 0.1218 s. TAR + Zstandard -3 used 67,205,006 bytes and took 0.1080 s and 0.1406 s on the same Mac. **Maximum** produced the smallest archive at **53,422,428 bytes**, saving 49.23% of the original size.
 
-[Compare the source builds and five alternatives](BENCHMARKS.md#source-build-comparison) · [Download the new measurements](docs/source-results.csv)
+Fast and TAR + Zstandard -3 timings are medians of 15 runs on one Mac. The NOP build used the native macOS launcher. The public source includes the new core codecs. The current Store app and GitHub downloads have separate results below.
 
-These changes are available in the source code. The Store app and GitHub packages have their own test results below.
+[See all three workloads and the test method](BENCHMARKS.md#macos-cli-speed-comparison) · [Download the round totals](docs/speed-rounds.csv) · [Earlier comparison with five alternatives](BENCHMARKS.md#source-build-comparison)
 
 ## NOP 1.8.7 downloads and benchmarks
 

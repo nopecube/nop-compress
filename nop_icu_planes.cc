@@ -157,10 +157,12 @@ void arrange(const std::vector<Region> &rows, const Counts &counts,
                     Chunk c{};
                     c.offset = offset + plane * half + start;
                     c.length = end - start;
-                    // Splitting related resource sections reduces match search
-                    // cost. Leave unsplit groups at the original quality.
+                    // Spend the search budget on low bytes. The high bytes
+                    // of UTF-16 strings usually repeat over short distances.
                     if constexpr (Encode) {
-                        if (rows[begin].section != 1 || rows[begin+n-1].section != 1) c.quality = 5;
+                        if (rows[begin].section != 1 || rows[begin+n-1].section != 1)
+                            c.quality = plane ? 4 : 5;
+                        else c.quality = 5;
                     }
                     chunks->push_back(std::move(c));
                 }
@@ -236,7 +238,7 @@ bool expand(const Chunk &c, uint8_t *dst) {
 }
 }  // namespace
 
-extern "C" size_t nop_planes_encode(const uint8_t *src, size_t size, uint8_t *dst, unsigned workers) {
+static size_t encode_planes(const uint8_t *src, size_t size, uint8_t *dst, unsigned workers, bool fast) {
     if (!src || !dst || size < kMin || size > kMax || size % 16 || !workers) return 0;
     try {
         Counts counts{};
@@ -249,7 +251,7 @@ extern "C" size_t nop_planes_encode(const uint8_t *src, size_t size, uint8_t *ds
             c.encoded.reset(new uint8_t[c.length]);
             size_t stored = c.length;
             c.bytes = planes.get() + c.offset;
-            if (BrotliEncoderCompress(c.quality, 22, BROTLI_MODE_GENERIC, c.length,
+            if (BrotliEncoderCompress(fast ? (c.quality == 4 ? 0 : 1) : c.quality, 22, BROTLI_MODE_GENERIC, c.length,
                                       c.bytes, &stored, c.encoded.get()) && stored < c.length) {
                 c.stored = stored;
                 c.bytes = c.encoded.get();
@@ -269,6 +271,14 @@ extern "C" size_t nop_planes_encode(const uint8_t *src, size_t size, uint8_t *ds
         }
         return pos;
     } catch (...) { return 0; }
+}
+
+extern "C" size_t nop_planes_encode(const uint8_t *src, size_t size, uint8_t *dst, unsigned workers) {
+    return encode_planes(src, size, dst, workers, false);
+}
+
+extern "C" size_t nop_planes_quick(const uint8_t *src, size_t size, uint8_t *dst, unsigned workers) {
+    return encode_planes(src, size, dst, workers, true);
 }
 
 extern "C" int nop_planes_decode(const uint8_t *src, size_t stored, uint8_t *dst, size_t size) {

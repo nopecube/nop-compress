@@ -1,8 +1,9 @@
 // SPDX-License-Identifier: GPL-3.0-only
-// Native macOS method-16 reader. TrueType instructions are never executed.
+// Native macOS method-16 transforms. TrueType instructions are never executed.
 #include "nop_font_decode.h"
 
 #include <brotli/decode.h>
+#include <brotli/encode.h>
 #include <dispatch/dispatch.h>
 #include <zlib.h>
 
@@ -31,6 +32,7 @@ constexpr size_t kLimit = 32u << 20;
 constexpr unsigned kLanes = 14;
 constexpr size_t kHeader = 8 + 8 * kLanes;
 using Buffer = std::unique_ptr<uint8_t, decltype(&std::free)>;
+using Bytes = std::vector<uint8_t>;
 
 uint32_t le32(const uint8_t* p) {
   return p[0] | (uint32_t(p[1]) << 8) | (uint32_t(p[2]) << 16) | (uint32_t(p[3]) << 24);
@@ -91,6 +93,39 @@ struct Jobs {
   std::atomic<unsigned> next{0};
   std::atomic<bool> ok{true};
 };
+
+void store32(uint8_t* p, uint32_t n) {
+  for (unsigned j = 0; j < 4; ++j) p[j] = static_cast<uint8_t>(n >> (8 * j));
+}
+
+// Encode independent Brotli streams. The caller concatenates them in field
+// order, regardless of which jobs finish first.
+struct EncodeJobs {
+  std::array<unsigned, kLanes> order;
+  std::array<Bytes, kLanes> raw;
+  std::array<Bytes, kLanes> packed;
+  std::atomic<unsigned> next{0};
+  std::atomic<bool> ok{true};
+};
+
+void encode_worker(void* ctx, size_t) {
+  auto& jobs = *static_cast<EncodeJobs*>(ctx);
+  while (jobs.ok.load(std::memory_order_relaxed)) {
+    const unsigned index = jobs.next.fetch_add(1, std::memory_order_relaxed);
+    if (index >= kLanes) return;
+    const unsigned i = jobs.order[index];
+    auto& input = jobs.raw[i];
+    auto& output = jobs.packed[i];
+    if (input.empty()) continue;
+    size_t stored = output.size();
+    if (!BrotliEncoderCompress(0, 20, BROTLI_MODE_GENERIC, input.size(), input.data(),
+                               &stored, output.data()) || !stored || stored > output.size()) {
+      jobs.ok.store(false, std::memory_order_relaxed);
+      return;
+    }
+    output.resize(stored);
+  }
+}
 void worker(void* ctx, size_t) {
   auto& jobs = *static_cast<Jobs*>(ctx);
   while (jobs.ok.load(std::memory_order_relaxed)) {
@@ -154,6 +189,63 @@ bool layout(const uint8_t* data, size_t size, size_t g, size_t gs, Layout& font)
   if (fmt > 1 || !n || (n + 1) * (fmt ? 4 : 2) > loca_size) return false;
   font = {loca, n, fmt == 1};
   return font.offset(0) == 0 && font.offset(n) <= gs;
+}
+
+void append(Bytes& lane, const uint8_t* p, size_t n) {
+  lane.insert(lane.end(), p, p + n);
+}
+
+// The wire format treats all glyphs as one continuous bytecode stream.
+// A PUSH can straddle glyph boundaries; do not restart parsing at a boundary.
+bool split_hints(const Bytes& hints, Bytes* fields) {
+  // Every instruction consumes at least one byte. Write opcodes directly
+  // into their bounded destination and trim the unused tail once.
+  fields[9].resize(hints.size());
+  fields[11].reserve(hints.size());
+  fields[10].reserve(hints.size() / 32);
+  size_t pos = 0, ops = 0;
+  while (pos < hints.size()) {
+    uint8_t op = hints[pos++];
+    fields[9][ops++] = op;
+    size_t n;
+    if (op == 64 || op == 65) {
+      if (pos == hints.size()) return false;
+      n = hints[pos++];
+      fields[10].push_back(static_cast<uint8_t>(n));
+    } else if (op >= 176 && op <= 191) {
+      n = (op & 7) + 1;
+    } else {
+      continue;
+    }
+    if (op == 65 || op >= 184) {
+      if (2 * n > hints.size() - pos) return false;
+      for (size_t j = 0; j < n; ++j) {
+        fields[12].push_back(hints[pos++]);
+        fields[13].push_back(hints[pos++]);
+      }
+    } else {
+      if (n > hints.size() - pos) return false;
+      // Fixed PUSHB runs are at most eight bytes. Keep them in the hot
+      // loop and use the vector range operation only for variable runs.
+      if (op == 64) {
+        append(fields[11], hints.data() + pos, n);
+        pos += n;
+      } else {
+        for (size_t j = 0; j < n; ++j) fields[11].push_back(hints[pos++]);
+      }
+    }
+  }
+  fields[9].resize(ops);
+  return true;
+}
+
+void transpose(Bytes& bytes, size_t width) {
+  Bytes columns(bytes.size());
+  const size_t rows = bytes.size() / width;
+  for (size_t j = 0; j < width; ++j) {
+    for (size_t i = 0; i < rows; ++i) columns[j * rows + i] = bytes[i * width + j];
+  }
+  bytes.swap(columns);
 }
 
 // Reconstruct the single continuous instruction stream, including original
@@ -243,8 +335,11 @@ bool glyphs(const Layout& font, Lane* fields, Lane hints, uint8_t* glyph, size_t
       }
       if (count > points) return false;
       points -= count;
-      x += count * ((f & 2) ? 1 : (f & 16) ? 0 : 2);
-      y += count * ((f & 4) ? 1 : (f & 32) ? 0 : 2);
+      // A short coordinate takes one byte. Otherwise a repeated
+      // coordinate takes zero bytes and a signed delta takes two.
+      constexpr uint8_t coordinate_bytes[4] = {2, 1, 0, 1};
+      x += count * coordinate_bytes[((f >> 1) & 1) | ((f >> 3) & 2)];
+      y += count * coordinate_bytes[((f >> 2) & 1) | ((f >> 4) & 2)];
     }
     if (k + x + y > size_t(end - p) || !flags.copy(p, k)) return false;
     p += k;
@@ -257,6 +352,149 @@ bool glyphs(const Layout& font, Lane* fields, Lane hints, uint8_t* glyph, size_t
   return hi == rows && ei == endpoints && !hints.size;
 }
 }  // namespace
+
+bool nop_font_split(const uint8_t* data, size_t size, size_t start, size_t length,
+                    std::vector<uint8_t>* fields) {
+  if (!data || !fields || size > kLimit || !length || length > size || start > size - length)
+    return false;
+  Layout font;
+  if (!layout(data, size, start, length, font)) return false;
+  const uint8_t* glyf = data + start;
+  append(fields[0], data, start);
+  append(fields[0], glyf + length, size - start - length);
+  fields[1].reserve(font.count * 10);
+  for (unsigned j = 5; j <= 7; ++j) fields[j].reserve(length / 8);
+  Bytes hints;
+  hints.reserve(length);
+  size_t left = 0;
+  for (size_t i = 1; i <= font.count; ++i) {
+    const size_t right = font.offset(i);
+    if (right == left) continue;
+    if (right < left || right > length || right - left < 10) return false;
+    const uint8_t* p = glyf + left;
+    const uint8_t* end = glyf + right;
+    left = right;
+    const unsigned contours = be16(p);
+    append(fields[1], p, 10);
+    p += 10;
+    if (!contours || contours >= 0x8000) {
+      append(fields[4], p, end - p);
+      continue;
+    }
+    if (2 * contours + 2 > size_t(end - p)) return false;
+    append(fields[2], p, 2 * contours);
+    p += 2 * contours;
+    size_t points = be16(p - 2) + 1;
+    size_t n = be16(p);
+    append(fields[3], p, 2);
+    p += 2;
+    if (n > size_t(end - p)) return false;
+    append(hints, p, n);
+    p += n;
+    const uint8_t* flags = p;
+    size_t x = 0, y = 0;
+    while (points) {
+      if (p == end) return false;
+      unsigned f = *p++;
+      unsigned count = 1;
+      if (f & 8) {
+        if (p == end) return false;
+        count += *p++;
+      }
+      if (count > points) return false;
+      points -= count;
+      // A short coordinate takes one byte. Otherwise a repeated
+      // coordinate takes zero bytes and a signed delta takes two.
+      constexpr uint8_t coordinate_bytes[4] = {2, 1, 0, 1};
+      x += count * coordinate_bytes[((f >> 1) & 1) | ((f >> 3) & 2)];
+      y += count * coordinate_bytes[((f >> 2) & 1) | ((f >> 4) & 2)];
+    }
+    if (x + y > size_t(end - p)) return false;
+    append(fields[5], flags, p - flags);
+    append(fields[6], p, x);
+    append(fields[7], p + x, y);
+    append(fields[8], p + x + y, end - p - x - y);
+  }
+  if (hints.size() < size / 16 || !split_hints(hints, fields)) return false;
+  append(fields[8], glyf + left, length - left);
+  transpose(fields[1], 10);
+  transpose(fields[2], 2);
+  return true;
+}
+
+extern "C" size_t nop_font_quick(const uint8_t* data, size_t size, uint8_t* dst,
+                                 unsigned workers) try {
+  if (!data || !dst || !workers || size < (256u << 10) || size > kLimit ||
+      be32(data) != 0x00010000) return 0;
+  const size_t count = be16(data + 4);
+  if (!count || count > 4096 || 12 + 16 * count > size) return 0;
+  size_t start = 0, length = 0;
+  for (size_t i = 0; i < count; ++i) {
+    const uint8_t* p = data + 12 + 16 * i;
+    if (be32(p) == 0x676c7966) {
+      start = be32(p + 8);
+      length = be32(p + 12);
+      break;
+    }
+  }
+
+  EncodeJobs jobs;
+  if (!nop_font_split(data, size, start, length, jobs.raw.data())) return 0;
+  // Sample across the lane: early glyphs can have very different operands
+  // from the rest. Prefer XOR only for a more concentrated distribution.
+  auto& values = jobs.raw[11];
+  bool use_xor = false;
+  if (values.size() >= 4096) {
+    uint64_t plain[256] = {}, delta[256] = {};
+    uint64_t a = 0, b = 0;
+    const size_t stride = (values.size() + 65535) / 65536;
+    for (size_t i = 1; i < values.size(); i += stride) {
+      ++plain[values[i]];
+      ++delta[values[i] ^ values[i-1]];
+    }
+    for (unsigned i = 0; i < 256; ++i) {
+      a += plain[i] * plain[i];
+      b += delta[i] * delta[i];
+    }
+    use_xor = b > a + a / 32;
+    if (use_xor) {
+      for (size_t i = values.size() - 1; i; --i) values[i] ^= values[i - 1];
+    }
+  }
+  size_t raw = 0;
+  for (unsigned i = 0; i < kLanes; ++i) {
+    jobs.order[i] = i;
+    const size_t n = jobs.raw[i].size();
+    raw += n;
+    if (n) jobs.packed[i].resize(BrotliEncoderMaxCompressedSize(n));
+  }
+  if (raw != size) return 0;
+  std::sort(jobs.order.begin(), jobs.order.end(), [&](unsigned i, unsigned j) {
+    return jobs.raw[i].size() > jobs.raw[j].size();
+  });
+  if (workers > 1 && size >= (1u << 20)) {
+    dispatch_apply_f(std::min(6u, workers), DISPATCH_APPLY_AUTO, &jobs, encode_worker);
+  } else {
+    encode_worker(&jobs, 0);
+  }
+  if (!jobs.ok.load(std::memory_order_relaxed)) return 0;
+  store32(dst, start);
+  store32(dst + 4, length);
+  size_t pos = kHeader;
+  for (unsigned i = 0; i < kLanes; ++i) {
+    const size_t n = jobs.packed[i].size();
+    if (n >= size - pos) return 0;
+    const uint32_t method = n ? ((i == 11 && use_xor) ? 3u : 1u) : 0;
+    store32(dst + 8 + 8 * i, jobs.raw[i].size());
+    store32(dst + 12 + 8 * i, (method << 30) | n);
+    if (n) std::memcpy(dst + pos, jobs.packed[i].data(), n);
+    pos += n;
+  }
+  return pos;
+} catch (...) {
+  // No allocation failure may cross the C interface.
+  return 0;
+}
 
 extern "C" int nop_font_decode(const uint8_t* data, size_t stored, uint8_t* dst, size_t expected) {
   if (!data || !dst || stored < kHeader || stored > expected || expected > kLimit) return 0;

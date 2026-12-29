@@ -577,7 +577,19 @@ except ImportError:
     _native_tiny = None
 
 
+try:
+    from nop_numeric import read_tiny_batch as _native_tiny_batch
+except ImportError:
+    _native_tiny_batch = None
+
+
 def _read_tiny_group(items):
+    if (os.name == "posix" and _native_tiny is not None and
+            _native_tiny_batch is not None and 2 <= len(items) <= 64):
+        rows = _native_tiny_batch(tuple((name, os.fsencode(path), _source_id(info))
+                                        for name, path, info in items))
+        if rows is not None:
+            return rows
     rows = []
     for name, path, expected in items:
         identity = _source_id(expected)
@@ -650,7 +662,7 @@ class _Writer:
         self.window = (min(12, 3 * workers) if executor and mode == "max" and not embedded
                        else workers)
         self.whole_prefetch_enabled = bool(
-            executor and workers > 1 and mode in ("balanced", "max") and
+            executor and workers > 1 and mode in ("fast", "balanced", "max") and
             not embedded and not compatible
         )
         self.whole_prefetch = {}
@@ -695,7 +707,7 @@ class _Writer:
     def refill_whole_prefetch(self):
         # Never bypass an earlier candidate that is waiting for memory. The
         # archive cursor must reach each candidate only after it is scheduled.
-        slots = min(8, 2 * (self.workers - 1))
+        slots = min(16, 3 * (self.workers - 1))
         ready = []
         while self.whole_prefetch_pending and len(self.whole_prefetch) + len(ready) < slots:
             size = self.whole_prefetch_pending[0][3]
@@ -772,8 +784,8 @@ class _Writer:
         # On a large, highly compressible group a second full per-file
         # search costs more than the solid encode. Keep that comparison
         # when earlier files offer cheap exact references, or in Max.
-        dense_group = (self.mode == "balanced" and len(group) >= 64 and
-                       len(frame) * 4 <= total and
+        dense_group = (self.mode in ("fast", "balanced") and len(group) >= 64 and
+                       len(frame) * (2 if self.mode == "fast" else 4) <= total and
                        not any(data in self.history.exact for _, data in group if data))
         if len(frame) >= floor and not dense_group:
             if self.mode == "fast" and len(frame) * 20 >= 19 * (total + floor):
@@ -1053,6 +1065,10 @@ class _Writer:
         from nop_codec import RAW, DEFLATE
 
         def literal(data, _mode, *, ceiling=BLOCK):
+            # Keep block references and sparse patches, but avoid re-running
+            # DEFLATE over a complete media block for a small header saving.
+            if self.mode == "fast":
+                return RAW, data
             middle = len(data) // 2
             sample = data[:2048] + data[middle:middle+2048] + data[-2048:]
             if len(zlib.compress(sample, 1)) < len(sample) * 0.97:
@@ -1075,7 +1091,7 @@ class _Writer:
                 data = _read(source, min(BLOCK, size))
 
     def try_whole_file(self, source, size, first, path=None):
-        if self.mode not in ("balanced", "max") or self.embedded:
+        if self.mode not in ("fast", "balanced", "max") or self.embedded:
             return False
         state = self.whole_prefetch.pop(path, None) if path is not None else None
         if state is not None:
@@ -1144,7 +1160,7 @@ class _Writer:
                             del whole, data
                             self.release_whole_prefetch(reserved_bytes)
                             remaining = 0
-                if (remaining and not self.compatible and not self.embedded and self.mode == "balanced"
+                if (remaining and not self.compatible and not self.embedded and self.mode in ("fast", "balanced")
                         and remaining >= 32768 and
                         (first.startswith((b"\x89PNG\r\n\x1a\n", b"wOF2", b"\xff\xd8\xff")) or
                          first.startswith(b"RIFF") and first[8:12] == b"WEBP")):
@@ -1239,11 +1255,11 @@ def _pack(src, dst, mode="balanced", *, workers=None, verify_output=False, embed
         # On ten-core Apple Silicon six concurrent trials improve archive times.
         apple_silicon = sys.platform == "darwin" and os.uname().machine == "arm64"
         wide = cpus >= 12 or (apple_silicon and cpus >= 10)
-        workers = min(6 if wide and not embedded else 3, cpus) if mode in ("balanced", "max") else 1
+        workers = min(6 if wide and not embedded else 3, cpus) if mode in ("fast", "balanced", "max") else 1
     if type(workers) is not int or not 1 <= workers <= 6:
         raise ValueError("Choose 1 to 6 workers")
-    if workers > 1 and mode not in ("balanced", "max"):
-        raise ValueError("Multiple workers require balanced or max mode")
+    if workers > 1 and mode not in ("fast", "balanced", "max"):
+        raise ValueError("Multiple workers require fast, balanced or max mode")
     dst = _destination(dst)
     if isinstance(src, (list, tuple)):
         src = _Selection(src, dst)
@@ -1254,7 +1270,7 @@ def _pack(src, dst, mode="balanced", *, workers=None, verify_output=False, embed
         root_kind = _kind(initial, src)
         if root_kind == b"D" and dst.resolve().is_relative_to(src.resolve()):
             raise ValueError("Choose an archive destination outside the source directory")
-        if automatic and mode == "balanced" and root_kind == b"F" and initial.st_size <= BLOCK:
+        if automatic and mode in ("fast", "balanced") and root_kind == b"F" and initial.st_size <= BLOCK:
             workers = 1
     meter = _Meter(progress) if progress is not None else None
     plan = None

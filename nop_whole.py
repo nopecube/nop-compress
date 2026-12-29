@@ -16,8 +16,31 @@ def dimensions(kind, size, stored):
     return kind in (STREAM, JPEG, FONT) and 0 < stored <= size <= LIMIT
 
 
+def _fast_font(data, mode, workers):
+    from nop_repack import _native
+    return _native.encode_font_fast(data, workers)
+
+
+def _fast_stream(data, mode, workers):
+    from nop_repack import _native
+    return _native.encode_stream_fast(data, workers)
+
+
 def encoder(first, size, mode="balanced"):
     if size < 65536 or size > LIMIT:
+        return None
+    if mode == "fast":
+        # Only try the low-effort transforms supported by the loaded module.
+        # Ordinary blocks remain the fallback, including for JPEG data.
+        if first.startswith(b"\0\1\0\0") and 256 << 10 <= size <= 32 << 20:
+            from nop_repack import _native
+            return (FONT, _fast_font) if hasattr(_native, "encode_font_fast") else None
+        if (512 << 10 <= size <= 8 << 20 or
+                size >= 16 << 20 and first[12:16] == b"CmnD"):
+            from nop_repack import _native
+            import nop_streamcodec
+            if hasattr(_native, "encode_stream_fast") and nop_streamcodec.candidate(first, size):
+                return STREAM, _fast_stream
         return None
     if first.startswith(b"\xff\xd8\xff"):
         import nop_repack

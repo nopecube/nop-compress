@@ -25,7 +25,7 @@ _BROTLI_XOR = 3 << 30
 _SIZE_MASK = _BROTLI - 1
 _FAST_LANE = 1 << 20
 _HINT_VALUES_LANE = 11
-_LONG_MATCH_LANES = (5, 6, 7, 9, 12, 13)  # Flags, coordinates, hint opcodes and words
+_LONG_MATCH_LANES = (5, 6, 7, 12, 13)  # Flags, coordinates and hint word planes
 # File prefetch can run several fonts at once. Share the workspace limit.
 _DENSE_SLOTS = BoundedSemaphore(6)
 
@@ -182,8 +182,15 @@ def _untranspose(data, width):
     return out
 
 
-def _split(data):
+def _split(data, *, balanced=False):
     g, gs, offsets = _layout(data)
+    if balanced and sys.platform == "darwin" and len(data) <= 32 << 20:
+        from nop_repack import _native
+        splitter = getattr(_native, "split_font", None)
+        if splitter is not None:
+            lanes = splitter(bytes(data), g, gs)
+            if lanes is not None:
+                return g, gs, lanes
     outer = data[:g] + data[g+gs:]
     if _split_glyphs is not None:
         heads, ends, lengths, other, flags, xs, ys, pad, hints = _split_glyphs(
@@ -251,7 +258,8 @@ def _compress_hint_values(lane):
     from nop_repack import _native
     original = bytes(lane)
     if _font_xor_delta_is_beneficial(original):
-        transformed_wire = _brotli(_native, _font_xor_delta(original), True)
+        # The delta removes most of the benefit of an extended match search.
+        transformed_wire = _native.encode_lane(_font_xor_delta(original))
         if transformed_wire is not None:
             return _BROTLI_XOR, transformed_wire
     return _compress(lane, True)
@@ -274,7 +282,7 @@ def encode(data, mode, workers):
     if not candidate(data[:4], len(data)):
         return None
     try:
-        parts = _split(data)
+        parts = _split(data, balanced=mode == "balanced")
     except ValueError:
         return None
     if parts is None:
@@ -283,6 +291,13 @@ def encode(data, mode, workers):
     def compress(index, lane):
         if mode == "max":
             return _dense_lane(lane)
+        if mode == "balanced" and index in (1, 10) and 64 << 10 <= len(lane) < _FAST_LANE:
+            # Transposed glyph headers and PUSH counts have short, local matches.
+            from nop_repack import _native
+            if _native is not None:
+                stored = _native.encode_lane(bytes(lane))
+                if stored is not None:
+                    return _BROTLI, stored
         if (mode == "balanced" and index == _HINT_VALUES_LANE and
                 len(lane) >= _FAST_LANE and _font_xor_delta is not None and
                 _font_xor_delta_is_beneficial is not None):
@@ -302,7 +317,7 @@ def encode(data, mode, workers):
     sizes = []
     for raw, (method, compressed) in zip(lanes, packed):
         sizes.extend((len(raw), method | len(compressed)))
-    frame = _HEADER.pack(g, gs, *sizes) + b"".join(data for _, data in packed)
+    frame = b"".join([_HEADER.pack(g, gs, *sizes), *(data for _, data in packed)])
     return frame if len(frame) < len(data) else None
 
 

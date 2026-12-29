@@ -2,7 +2,7 @@
 
 [Turkish translation](docs/translations/tr/FORMAT.md)
 
-NOP 1.8 adds methods 14–16 for large compressible files, JPEG, and TrueType in Balanced and Maximum modes. The initial representations can be read by 1.8.0. Version requirements for later representations are listed below. `NSB1`, `NJS2`, and XOR-transformed TrueType channels require NOP 1.8.5. The `NSI2` representation with parallel resource tables requires NOP 1.8.6. `NPQ1` in method 13 and `NSB1` code 129 require NOP 1.8.7.
+NOP 1.8 introduced methods 14–16 for large compressible files, JPEG and TrueType in Balanced and Maximum modes. With the optional native codecs, Fast can also write existing stream (14) and TrueType (16) frames. It skips JPEG repacking (15). The initial representations can be read by 1.8.0. Version requirements for later representations are listed below. `NSB1`, `NJS2`, and XOR-transformed TrueType channels require NOP 1.8.5. The `NSI2` representation with parallel resource tables requires NOP 1.8.6. `NPQ1` in method 13 and `NSB1` code 129 require NOP 1.8.7.
 
 NOP 1.7 adds method 13, which covers an entire file. It is available in all compression modes. `--compatible` disables this method.
 
@@ -137,7 +137,7 @@ Each record contains a `uint8` method, a `uint32` payload length, and a payload 
 | 254 | Difference record against a previous block |
 | 255 | `uint8` slot number of a previous block of the same length |
 
-The 32-slot history is empty at the start of the archive. File frames (13–16) and every decoded block except method 255 are placed in the next slot. The first slot is 0, and the slot after 31 is 0 again. Method 255 does not advance the window.
+The 32-slot history is empty at the start of the archive. Each ordinary decoded block except method 255 occupies the next slot. Whole-file frames (13–16) and solid groups leave the history unchanged. The first slot is 0, and the slot after 31 is 0 again. Method 255 does not advance the window.
 
 The first two bytes of a difference record are the base slot and schema ID. In schema 0, the remaining payload is a zlib stream of the full-length difference to be XORed with the base block. In schema 1, triples of `gap, length, new_bytes` are read until the payload ends. The gap is measured from the end of the preceding change; the initial end is zero. The gap and positive length are unsigned LEB128 values of at most three bytes each. Unchanged bytes come from the base block.
 

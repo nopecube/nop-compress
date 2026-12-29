@@ -5,6 +5,7 @@
 from cpython.bytes cimport PyBytes_FromStringAndSize
 from libc.stdint cimport uint8_t
 from libc.stddef cimport size_t
+from libcpp.vector cimport vector
 
 cdef extern from "nop_brunsli_bridge.h" nogil:
     int nr_encode_auto(const uint8_t* data, size_t size, size_t max_output, unsigned workers,
@@ -124,6 +125,7 @@ def large_progressive(bytes prefix, size_t size):
 
 cdef extern from "nop_lanes.h" nogil:
     size_t nop_lanes_encode(const uint8_t*, size_t, uint8_t*) noexcept
+    size_t nop_lanes_quick(const uint8_t*, size_t, uint8_t*) noexcept
     int nop_lanes_decode(const uint8_t*, size_t, uint8_t*, size_t) noexcept
 
 
@@ -157,13 +159,48 @@ def decode_stream(bytes payload, size_t expected):
 # platforms continue to decode the same lanes through the portable reader.
 cdef extern from * nogil:
     """
+    #include <vector>
     #if defined(__APPLE__)
     #include "nop_font_decode.h"
     #else
     static int nop_font_decode(const uint8_t*, size_t, uint8_t*, size_t) { return 0; }
+    static size_t nop_font_quick(const uint8_t*, size_t, uint8_t*, unsigned) { return 0; }
+    static bool nop_font_split(const uint8_t*, size_t, size_t, size_t,
+                               std::vector<uint8_t>*) { return false; }
     #endif
     """
     int nop_font_decode(const uint8_t*, size_t, uint8_t*, size_t) noexcept
+    size_t nop_font_quick(const uint8_t*, size_t, uint8_t*, unsigned) noexcept
+    bint nop_font_split(const uint8_t*, size_t, size_t, size_t,
+                        vector[uint8_t]*) except +
+
+
+def split_font(bytes data, size_t start, size_t length):
+    """Split glyph and PUSH fields outside the GIL into the method-16 lanes."""
+    cdef size_t size = len(data)
+    cdef const uint8_t* src = data
+    cdef vector[uint8_t] lanes[14]
+    cdef bint ok
+    cdef unsigned i
+    with nogil:
+        ok = nop_font_split(src, size, start, length, lanes)
+    if not ok:
+        return None
+    return [PyBytes_FromStringAndSize(<const char*>lanes[i].data(), lanes[i].size())
+            for i in range(14)]
+
+
+def encode_font_fast(bytes data, unsigned workers):
+    """Return an ordinary method-16 payload or decline the native fast path."""
+    cdef size_t size = len(data), stored
+    if not (256 << 10) <= size <= (32 << 20) or not workers:
+        return None
+    cdef bytes out = PyBytes_FromStringAndSize(NULL, size)
+    cdef uint8_t* dst = <uint8_t*><char*>out
+    cdef const uint8_t* src = data
+    with nogil:
+        stored = nop_font_quick(src, size, dst, workers)
+    return out[:stored] if 0 < stored < size else None
 
 
 def decode_font(bytes data, size_t size):
@@ -181,7 +218,24 @@ def decode_font(bytes data, size_t size):
 
 cdef extern from "nop_icu_planes.h" nogil:
     size_t nop_planes_encode(const uint8_t*, size_t, uint8_t*, unsigned) noexcept
+    size_t nop_planes_quick(const uint8_t*, size_t, uint8_t*, unsigned) noexcept
     int nop_planes_decode(const uint8_t*, size_t, uint8_t*, size_t) noexcept
+
+
+def encode_stream_fast(bytes data, unsigned workers):
+    cdef size_t size = len(data), stored
+    if not workers or not ((512 << 10) <= size <= (8 << 20) or
+                           (16 << 20) <= size <= (64 << 20)):
+        return None
+    cdef bytes out = PyBytes_FromStringAndSize(NULL, size)
+    cdef const uint8_t* src = data
+    cdef uint8_t* dst = <uint8_t*><char*>out
+    with nogil:
+        if size <= (8 << 20):
+            stored = nop_lanes_quick(src, size, dst)
+        else:
+            stored = nop_planes_quick(src, size, dst, workers)
+    return out[:stored] if stored else None
 
 
 def encode_planes(bytes data, unsigned workers):

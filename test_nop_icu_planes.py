@@ -8,6 +8,7 @@ from unittest.mock import patch
 
 import nop_repack
 import nop_streamcodec as codec
+import nop_whole
 
 
 def fixture():
@@ -45,6 +46,31 @@ class ResourcePlanes(unittest.TestCase):
         self.assertEqual(nop_repack._native.encode_planes(self.raw, 1), self.wire)
         self.assertEqual(hashlib.sha256(codec.decode(self.wire, len(self.raw))).digest(),
                          hashlib.sha256(self.raw).digest())
+
+    @unittest.skipUnless(hasattr(nop_repack._native, "encode_stream_fast"),
+                         "fast native resource codec not built")
+    def test_fast_planes_preserve_aliases_and_full_file_hash(self):
+        sample = self.raw[:codec.SAMPLE_SIZE]
+        size = len(self.raw)
+        kind, encode = nop_whole.encoder(sample, size, "fast")
+        self.assertEqual(kind, nop_whole.STREAM)
+        fast = nop_repack._native.encode_stream_fast
+        frame = encode(self.raw, "fast", 4)
+        self.assertEqual(frame, fast(self.raw, 1))
+        self.assertEqual(frame[:4], b"NSI2")
+        self.assertEqual(struct.unpack_from("<4H", frame, 4), (2, 1, 1, 1))
+        self.assertLess(len(frame), size)
+        self.assertEqual(hashlib.sha256(codec.decode(frame, size)).digest(),
+                         hashlib.sha256(self.raw).digest())
+        with patch.object(nop_repack, "_native", None):
+            self.assertIsNone(nop_whole.encoder(sample, size, "fast"))
+        for bad in (frame[:-1], frame + b"x"):
+            with self.assertRaises(ValueError):
+                codec.decode(bad, size)
+        self.assertIsNone(fast(self.raw, 0))
+        self.assertIsNone(fast(self.raw[:-1], 4))
+        invalid = self.raw[:40] + bytes(4) + self.raw[44:]
+        self.assertIsNone(fast(invalid, 4))
 
     def test_reject_bad_permutation_truncation_and_trailing_data(self):
         wire = self.wire

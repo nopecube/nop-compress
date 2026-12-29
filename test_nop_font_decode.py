@@ -36,6 +36,88 @@ class FontCodecDispatch(unittest.TestCase):
             with patch.object(nop_repack, "_native", module):
                 self.assertEqual(nop_font.decode(frame, len(original)), original)
 
+    def test_unavailable_splitter_preserves_font_layout(self):
+        original = hinted_font()
+        reference = nop_font._split(original)
+        for module in (None, SimpleNamespace(), SimpleNamespace(split_font=lambda *args: None)):
+            with patch.object(nop_repack, "_native", module):
+                self.assertEqual(nop_font._split(original, balanced=True), reference)
+
+
+@unittest.skipUnless(sys.platform == "darwin" and hasattr(nop_repack._native, "split_font"),
+                     "native font splitter requires the macOS codec")
+class NativeFontSplit(unittest.TestCase):
+    def test_quick_frame_reads_with_both_existing_readers(self):
+        # Extra data beyond the tables also exercises the parallel threshold.
+        raw = hinted_font() + bytes(800000)
+        fast = nop_repack._native.encode_font_fast
+        frame = fast(raw, 6)
+        self.assertIsNotNone(frame)
+        self.assertEqual(frame, fast(raw, 1))
+        self.assertLess(len(frame), len(raw))
+        self.assertEqual(nop_font.decode(frame, len(raw)), raw)
+        with patch.object(nop_repack._native, "decode_font", return_value=None):
+            self.assertEqual(nop_font.decode(frame, len(raw)), raw)
+        for invalid in (frame[:-1], frame + b"X"):
+            with self.assertRaises(ValueError):
+                nop_font.decode(invalid, len(raw))
+        self.assertIsNone(fast(raw, 0))
+        self.assertIsNone(fast(raw[:500], 4))
+        self.assertIsNone(fast(raw[:4] + bytes(len(raw) - 4), 4))
+
+    def test_quick_operand_delta_matches_portable_reader(self):
+        source = bytearray(hinted_font())
+        g, _, offsets = nop_font._layout(source)
+        for left, right in zip(offsets, offsets[1:]):
+            start = g + left
+            if left == right or source[start:start+2] != b"\0\1":
+                continue
+            # One NPUSHB spanning the existing instruction space. Successive
+            # bytes have many more repeated XOR deltas than literal values.
+            n = struct.unpack_from(">H", source, start + 12)[0] - 2
+            source[start+14:start+16+n] = bytes((64, n)) + bytes(range(n))
+        raw = bytes(source)
+        frame = nop_repack._native.encode_font_fast(raw, 2)
+        self.assertEqual(struct.unpack_from("<I", frame, 12 + 8 * 11)[0] >> 30, 3)
+        self.assertEqual(nop_font.decode(frame, len(raw)), raw)
+        with patch.object(nop_repack._native, "decode_font", return_value=None):
+            self.assertEqual(nop_font.decode(frame, len(raw)), raw)
+
+    def test_all_lanes_match_with_both_offset_widths(self):
+        original = hinted_font()
+        g, gs, _ = nop_font._layout(original)
+        head = struct.unpack_from(">I", original, 20)[0]
+        loca = struct.unpack_from(">I", original, 68)[0]
+        for extra in (b"", b"padding"):
+            raw = original + extra
+            fields = nop_repack._native.split_font(raw, g, gs)
+            self.assertEqual(fields, nop_font._split(raw)[2])
+            self.assertEqual(sum(map(len, fields)), len(raw))
+        # A narrow loca table stores half-offsets. Use one compound glyph
+        # and one large, even-aligned hinted glyph.
+        narrow = bytearray(original)
+        narrow[head + 50:head + 52] = b"\0\0"
+        struct.pack_into(">H", narrow, struct.unpack_from(">I", original, 52)[0] + 4, 2)
+        narrow[g:g+18] = b"\xff\xff" + bytes(16)
+        hints = bytes((0xb1, 1, 2, 0x41, 1, 0, 15)) * 5000
+        body = struct.pack(">hhhhhHH", 1, 0, 0, 0, 0, 1, len(hints)) + hints + b"\x39\x01"
+        narrow[g+18:g+18+len(body)] = body
+        struct.pack_into(">HHH", narrow, loca, 0, 9, 9+len(body)//2)
+        raw = bytes(narrow)
+        self.assertEqual(nop_repack._native.split_font(raw, g, gs), nop_font._split(raw)[2])
+
+    def test_splitter_rejects_invalid_ranges_and_operands(self):
+        raw = hinted_font()
+        g, gs, offsets = nop_font._layout(raw)
+        split = nop_repack._native.split_font
+        for start, length in ((0, gs), (g, gs + 1), (len(raw), 1), (g, 0)):
+            self.assertIsNone(split(raw, start, length))
+        for pos, change in ((g+12, b"\xff\xff"), (g+14+190, b"\x39\xff"),
+                            (g+offsets[-1]-7, b"\xbf")):
+            damaged = raw[:pos] + change + raw[pos+len(change):]
+            self.assertIsNone(split(damaged, g, gs))
+            self.assertIsNone(nop_repack._native.encode_font_fast(damaged, 3))
+
 
 @unittest.skipUnless(sys.platform == "darwin" and hasattr(nop_repack._native, "decode_font"),
                      "native font decoder requires the macOS codec")

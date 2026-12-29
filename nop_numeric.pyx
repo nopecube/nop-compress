@@ -387,6 +387,54 @@ def read_tiny(bytes path, uint64_t dev, uint64_t ino, int size, int64_t modified
     return data
 
 
+cdef struct _TinyRead:
+    const char *path
+    uint64_t dev, ino
+    int size
+    int64_t modified, changed
+    char *out
+
+
+def read_tiny_batch(tuple entries not None):
+    """Read a bounded worker batch under one GIL release, in archive order."""
+    cdef _TinyRead jobs[64]
+    cdef Py_ssize_t i, count = len(entries)
+    cdef bytes path, data
+    cdef int rc = 0
+    if count > 64:
+        raise ValueError("Too many small files")
+    # Keep immutable paths and output buffers alive across the native loop.
+    paths, rows = [], []
+    for i in range(count):
+        name, path, identity = entries[i]
+        dev, ino, size, modified, changed = identity
+        jobs[i].size = size
+        if not 0 <= jobs[i].size <= 4096 or path is None or b"\x00" in path:
+            raise ValueError("Invalid small file")
+        if not (-(1 << 63) <= modified < (1 << 63) and
+                -(1 << 63) <= changed < (1 << 63)):
+            return None  # Use the existing reader for out-of-range timestamps.
+        jobs[i].dev = dev
+        jobs[i].ino = ino
+        jobs[i].modified = modified
+        jobs[i].changed = changed
+        paths.append(path)
+        jobs[i].path = PyBytes_AS_STRING(path)
+        data = PyBytes_FromStringAndSize(NULL, jobs[i].size)
+        rows.append((name, data))
+        jobs[i].out = PyBytes_AS_STRING(data)
+    with nogil:
+        for i in range(count):
+            rc = tiny_read(jobs[i].path, jobs[i].dev, jobs[i].ino, jobs[i].size,
+                           jobs[i].modified, jobs[i].changed, jobs[i].out)
+            if rc:
+                break
+    if rc:
+        raise ValueError("Could not read unchanged regular file: " +
+                         paths[i].decode(errors="replace"))
+    return rows
+
+
 def font_split_glyphs(const unsigned char[::1] data not None,
                       Py_ssize_t glyf_start, Py_ssize_t glyf_size,
                       offsets):

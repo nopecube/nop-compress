@@ -29,6 +29,7 @@ extern "C" {
 /* Caller provides exactly size bytes of destination storage for encode,
    or expected bytes for decode. The two buffers may not overlap. */
 size_t nop_lanes_encode(const uint8_t *src, size_t size, uint8_t *dst);
+size_t nop_lanes_quick(const uint8_t *src, size_t size, uint8_t *dst);
 int nop_lanes_decode(const uint8_t *src, size_t size, uint8_t *dst, size_t expected);
 #ifdef __cplusplus
 }

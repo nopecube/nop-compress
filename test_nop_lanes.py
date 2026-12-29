@@ -1,13 +1,42 @@
 # SPDX-License-Identifier: GPL-3.0-only
 """Reversible byte lanes, prefix coding and native grouped restore."""
 import hashlib
+from pathlib import Path
 import random
 import struct
+from tempfile import TemporaryDirectory
+from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
+import nop_archive
 import nop_repack
 import nop_streamcodec as codec
+import nop_whole
+
+
+def records():
+    rng = random.Random(108)
+    return b"".join(rng.randbytes(9) + b"ABCD" for _ in range(47000)) + b"tail"
+
+
+class FastFallback(unittest.TestCase):
+    def test_missing_or_older_extension_uses_portable_blocks(self):
+        raw = records()
+        self.assertTrue(codec.candidate(raw, len(raw)))
+        for module in (None, SimpleNamespace()):
+            with patch.object(nop_repack, "_native", module):
+                for first, size in ((raw[:65536], len(raw)), (b"\0\1\0\0", 1 << 20),
+                                    (bytes(12) + b"CmnD", 16 << 20)):
+                    self.assertIsNone(nop_whole.encoder(first, size, "fast"))
+        with patch.object(nop_repack, "_native", None), TemporaryDirectory() as folder:
+            src, archive, out = (Path(folder) / name for name in ("input", "a.nop", "out"))
+            src.write_bytes(raw)
+            nop_archive.pack(src, archive, mode="fast", workers=2, verify_output=True)
+            self.assertNotIn(nop_whole.STREAM, nop_archive.verify(archive, stats=True)["blocks"])
+            nop_archive.unpack(archive, out)
+            self.assertEqual(hashlib.sha256(out.read_bytes()).digest(),
+                             hashlib.sha256(raw).digest())
 
 
 @unittest.skipUnless(hasattr(nop_repack._native, "encode_stream"), "native Brotli codec not built")
@@ -31,10 +60,31 @@ class NativeLanes(unittest.TestCase):
         return frame
 
     def test_arbitrary_stride_partial_record(self):
-        rng = random.Random(108)
-        raw = b"".join(rng.randbytes(9) + b"ABCD" for _ in range(47000)) + b"tail"
+        raw = records()
         frame = self.roundtrip(raw, 13)
         self.assertEqual(codec.encode(raw, "balanced", 3), frame)
+
+    @unittest.skipUnless(hasattr(nop_repack._native, "encode_stream_fast"),
+                         "fast native lanes not built")
+    def test_fast_lanes_use_the_existing_reader(self):
+        native = nop_repack._native.encode_stream_fast
+        text = b"".join(b"index/name/%06d\r\n" % n for n in range(42000))
+        for raw, width in ((records(), 13), (text, 128)):
+            with self.subTest(width=width):
+                kind, encode = nop_whole.encoder(raw[:codec.SAMPLE_SIZE], len(raw), "fast")
+                self.assertEqual(kind, nop_whole.STREAM)
+                frame = encode(raw, "fast", 4)
+                self.assertEqual(frame, native(raw, 1))
+                self.assertEqual(frame[:5], b"NSB1" + bytes([width]))
+                self.assertLess(len(frame), len(raw))
+                self.assertEqual(hashlib.sha256(codec.decode(frame, len(raw))).digest(),
+                                 hashlib.sha256(raw).digest())
+                for bad in (frame[:-1], frame + b"x"):
+                    with self.assertRaises(ValueError):
+                        codec.decode(bad, len(raw))
+        self.assertIsNone(native(text, 0))
+        self.assertIsNone(native(text[:codec.MIN_INPUT - 1], 2))
+        self.assertIsNone(native(random.Random(97).randbytes(530000), 2))
 
     def test_line_prefixes_preserve_blank_long_duplicate_and_crlf(self):
         raw = b"".join(b"index/name/%06d\r\n" % n for n in range(42000))
@@ -81,6 +131,11 @@ class NativeLanes(unittest.TestCase):
             offset += len(pieces[-1])
         raw = bytes(table).ljust(8192, b"\xbc") + b"".join(pieces)
         frame = self.roundtrip(raw, 129)
+        if hasattr(nop_repack._native, "encode_stream_fast"):
+            fast = nop_repack._native.encode_stream_fast(raw, 3)
+            self.assertEqual(fast[:5], b"NSB1\x81")
+            self.assertEqual(hashlib.sha256(codec.decode(fast, len(raw))).digest(),
+                             hashlib.sha256(raw).digest())
         for pos in [9, 13, 25, 9+len(table)]:
             with self.assertRaises(ValueError):
                 codec.decode(frame[:pos]+b"\xff"*4+frame[pos+4:], len(raw))

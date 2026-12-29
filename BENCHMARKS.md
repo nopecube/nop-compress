@@ -1,6 +1,64 @@
 # NOP Compress benchmarks
 
-[Source build comparison](#source-build-comparison) · [Source measurements (CSV)](docs/source-results.csv)
+[macOS CLI speed comparison](#macos-cli-speed-comparison) · [Source build comparison](#source-build-comparison) · [Source measurements (CSV)](docs/source-results.csv)
+
+## macOS CLI speed comparison
+
+On December 29, 2026, NOPECUBE LLC tested local macOS CLI builds on an Apple M4 with 10 CPU cores, 16 GiB of memory and macOS 27.2. **Fast** beat TAR + Zstandard -3 on size, packing time and extraction time for the full set of 28 inputs. Fast used fewer bytes and had lower median times in both directions across 15 paired folder runs. **Maximum** kept the smallest total in each comparison. The fastest and smallest results came from different modes.
+
+[Download all 459 trials](docs/speed-trials.csv) · [Download the round totals](docs/speed-rounds.csv)
+
+### Head-to-head comparison on 171 files
+
+In the first three rounds Fast won two of three packing runs, while TAR + Zstandard -3 had the lower median packing time. We kept those rounds and ran 12 more with alternating order and the same binaries. Over all 15 rounds, NOP won **10 of 15** on packing time and **15 of 15** on extraction time. The differences are sensitive to disk activity.
+
+| Configuration | Bytes | Pack (s) | Extract (s) | Test (s) |
+|---|---:|---:|---:|---:|
+| NOP Fast | **65,922,764** | **0.1057** | **0.1218** | 0.1388 |
+| TAR + Zstandard -3 | 67,205,006 | 0.1080 | 0.1406 | **0.1380** |
+
+### All five configurations on the same folder
+
+The input contained 105,234,120 bytes. This table covers the three original rounds with every configuration. Balanced saved time packing at a cost of 242,204 extra bytes compared with Prior Balanced.
+
+| Configuration | Bytes | Pack (s) | Extract (s) | Test (s) |
+|---|---:|---:|---:|---:|
+| NOP Fast | 65,922,764 | 0.1138 | **0.1293** | 0.1372 |
+| NOP Balanced | 57,151,873 | 0.5297 | 0.2681 | 0.2509 |
+| Prior Balanced | 56,909,669 | 0.5588 | 0.2862 | 0.2380 |
+| NOP Maximum | **53,422,428** | 2.7639 | 0.9517 | 0.8229 |
+| TAR + Zstandard -3 | 67,205,038 | **0.1068** | 0.1434 | **0.1350** |
+
+### All 28 inputs packed separately
+
+This set adds a generated directory containing 40,000 small CSV files. The complete set held 40,171 files and 105,699,720 bytes. Fast beat TAR + Zstandard -3 in 3 of 3 packing rounds and 3 of 3 extraction rounds.
+
+| Configuration | Bytes | Pack (s) | Extract (s) | Test (s) |
+|---|---:|---:|---:|---:|
+| NOP Fast | 65,900,742 | **1.2454** | 2.1379 | 1.5866 |
+| NOP Balanced | 57,163,867 | 1.9127 | **1.9928** | 1.7980 |
+| Prior Balanced | 56,921,663 | 2.0838 | 2.1600 | 1.8566 |
+| NOP Maximum | **53,432,404** | 6.8083 | 3.0270 | 2.5563 |
+| TAR + Zstandard -3 | 67,436,369 | 2.0948 | 3.9556 | **0.7699** |
+
+### The 27 real inputs alone
+
+These are the same 171 files as the folder test, split into 27 archives. The table excludes the generated CSV directory. Command startup has more impact here.
+
+| Configuration | Bytes | Pack (s) | Extract (s) | Test (s) |
+|---|---:|---:|---:|---:|
+| NOP Fast | 65,876,302 | 0.4902 | **0.3570** | 1.4754 |
+| NOP Balanced | 57,154,338 | 1.0540 | 0.5094 | 1.6621 |
+| Prior Balanced | 56,912,134 | 1.2482 | 0.5102 | 1.7069 |
+| NOP Maximum | **53,422,875** | 5.9488 | 1.5487 | 2.4196 |
+| TAR + Zstandard -3 | 67,189,136 | **0.4107** | 0.4152 | **0.6051** |
+
+### How to interpret the results
+
+- Both NOP builds used the macOS launcher with embedded CPython 3.12 and native codecs. Prior Balanced used the encoder before this speed update. The public source includes the core codec changes. The desktop package's native launcher adds a separate path for eligible folders. Running the Python CLI alone can give different timings and sizes. The Store and GitHub packages are unchanged.
+- We used `nop c INPUT -o ARCHIVE -m fast --no-progress` for Fast and changed the mode for Balanced and Maximum. The reference streamed USTAR through `zstd -3 -T0`. We rotated the order of the five configurations and timed each command from launch to exit. Except for the 15-round comparison, each column is the median of three rounds. We summed the individual inputs within a round before computing the median.
+- Test time measures archive verification separately from extraction. After extraction we compared every path, file size, SHA-256 hash and directory with the source. All **609,234 file comparisons** matched across the 459 round trips. The 27-input table reuses a subset of those trials.
+- The CSV files label the three new modes `candidate-fast`, `candidate-balanced` and `candidate-max`. The other labels are `prior-balanced` and `tar-zstd3`. In the separate trials, case 21 is the generated directory. Execution times are in nanoseconds. This comparison covers one machine and one data set.
 
 ## NOP 1.8.7 release measurements
 
@@ -63,7 +121,7 @@ After timing, we compared restored paths, byte counts and SHA-256 hashes with th
 
 ## Source build comparison
 
-On December 28, 2026, NOPECUBE LLC repeated the tests on a 10-core Apple M4 with 16 GiB of memory and macOS 27.2. **Source** is the revised encoder in this repository. **Previous** is the encoder before these changes. Both ran with CPython 3.12, compiled codec modules and optional native acceleration. The Store app and downloadable 1.8.7 packages have not been replaced.
+On December 28, 2026, NOPECUBE LLC repeated the tests on a 10-core Apple M4 with 16 GiB of memory and macOS 27.2. **Source** is the encoder tested on December 28, before the macOS speed update. **Previous** is the encoder before these changes. Both ran with CPython 3.12, compiled codec modules and optional native acceleration. The Store app and downloadable 1.8.7 packages have not been replaced.
 
 ### One folder
 
