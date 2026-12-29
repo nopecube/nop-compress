@@ -155,7 +155,18 @@ class ResourcePlanes(unittest.TestCase):
         expected[tail-16:tail:2] = b"abcdefgh"
         expected[tail-15:tail:2] = b"\x01"*8
         self.assertEqual(codec.decode(bytes(wire), size), expected)
-        for index, word in [(0, page), (1, (3 << 28) | 16), (1, (1 << 28) | 32),
+        # Repeat with independently calculated layout 3 differences.
+        # Carry across the two page buckets, then restart at the layout
+        # boundary and at the 512 Ki-pair boundary before the short tail.
+        delta = wire.copy()
+        for i in (1, 2, 4, 5):
+            struct.pack_into("<I", delta, 12 + 4*i, words[i] | (3 << 28))
+        first = 12 + 4*len(words) + 2*12 + 4
+        for offset, length in ((first, 16), (first+24, block), (first+24+block, 8)):
+            for j in range(offset+1, offset+length):
+                delta[j] = (wire[j] - wire[j-1]) & 255
+        self.assertEqual(codec.decode(bytes(delta), size), expected)
+        for index, word in [(0, page), (1, (4 << 28) | 16), (1, (1 << 28) | 32),
                             (1, page | 17), (1, page | size)]:
             broken = wire.copy()
             struct.pack_into("<I", broken, 12+index*4, word)
@@ -322,11 +333,11 @@ class ResourcePlanes(unittest.TestCase):
         frame = hybrid(raw, 1)
         self.assertEqual(struct.unpack_from("<H", frame, 6)[0], 4)
         # The byte-oriented key prefix uses layout 1. The aligned string
-        # and table ranges still use the paired byte layout.
+        # range uses plain page order, the table uses its differences.
         words = struct.unpack_from("<7I", frame, 12)
         self.assertIn((1 << 28) | start, words)
         self.assertIn((2 << 28) | (start + 32 + 4 * 128), words)
-        self.assertIn((2 << 28) | (start + 32 + 4 * 1024), words)
+        self.assertIn((3 << 28) | (start + 32 + 4 * 1024), words)
         self.assertEqual(frame, hybrid(raw, 8))
         self.assertEqual(codec.decode(frame, len(raw)), raw)
 

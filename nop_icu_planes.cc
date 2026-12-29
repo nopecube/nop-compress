@@ -15,6 +15,9 @@
 #if defined(__APPLE__)
 #include <dispatch/dispatch.h>
 #endif
+#if defined(__aarch64__) && defined(__ARM_NEON)
+#include <arm_neon.h>
+#endif
 #include <utility>
 #include <vector>
 
@@ -235,6 +238,13 @@ void choose_layout(const uint8_t *src, Region &row) {
     // Let short dictionary tries share page buckets with nearby tables.
     // Keep longer opaque byte streams contiguous.
     row.layout = (byte_trie && row.length >= (1u << 20)) || byte_table || resource_keys ? 1 : 2;
+    // Neighboring entries in index tables tend to have close offsets
+    // within the same page. Retain plain page order for dictionary text.
+    const bool resource_table = row.group == 1 && (row.section == 2 ||
+        (row.section == 1 && row.page && row.length >= (256u << 10)));
+    if (row.layout == 2 && (resource_table || row.group == 0 ||
+                            (row.group == 3 && row.section >= 2)))
+        row.layout = 3;
 }
 
 struct Chunk {
@@ -242,6 +252,7 @@ struct Chunk {
     const uint8_t *bytes = nullptr;
     size_t stored = 0;
     int quality = 6, quick = 1;
+    bool table_high = false, long_history = false;
     uint8_t converter_window = 0;
     bool sample_high = false;
     size_t priority = 0;
@@ -360,10 +371,46 @@ static void by_page(const uint8_t *__restrict input, uint8_t *__restrict output,
 template<class Job, class Fn>
 bool parallel(std::vector<Job> &chunks, unsigned workers, Fn run);
 
+// Layout 3 keeps the page permutation, then stores low-byte differences.
+// Each lane starts from zero and owns a disjoint part of the low plane.
+template<bool Encode>
+void difference(uint8_t *bytes, size_t length) {
+    size_t pos = 0;
+    uint8_t prior = 0;
+#if defined(__aarch64__) && defined(__ARM_NEON)
+    uint8x16_t carry = vdupq_n_u8(0);
+    const uint8x16_t zero = vdupq_n_u8(0);
+    for (; pos + 16 <= length; pos += 16) {
+        uint8x16_t x = vld1q_u8(bytes + pos);
+        if constexpr (Encode) {
+            vst1q_u8(bytes + pos, vsubq_u8(x, vextq_u8(carry, x, 15)));
+            carry = x;
+        } else {
+            x = vaddq_u8(x, vextq_u8(zero, x, 15));
+            x = vaddq_u8(x, vextq_u8(zero, x, 14));
+            x = vaddq_u8(x, vextq_u8(zero, x, 12));
+            x = vaddq_u8(x, vextq_u8(zero, x, 8));
+            carry = vaddq_u8(x, vdupq_laneq_u8(carry, 15));
+            vst1q_u8(bytes + pos, carry);
+        }
+    }
+    prior = vgetq_lane_u8(carry, 15);
+#endif
+    for (; pos < length; ++pos) {
+        const uint8_t x = bytes[pos];
+        bytes[pos] = uint8_t(Encode ? x - prior : x + prior);
+        prior = Encode ? x : bytes[pos];
+    }
+}
+
 template<bool Encode>
 void move_lane(const uint8_t *input, uint8_t *output, const Lane &lane) {
-    if (lane.layout == 2) {
+    if (lane.layout >= 2) {
         by_page<Encode>(input, output, lane);
+        if constexpr (Encode) {
+            if (lane.layout == 3)
+                difference<true>(output + lane.spans.front().offset, lane.length);
+        }
     } else if (lane.layout == 1) {
         for (const auto &s : lane.spans) {
             if constexpr (Encode) memcpy(output + s.offset, input + s.start, s.length);
@@ -374,6 +421,12 @@ void move_lane(const uint8_t *input, uint8_t *output, const Lane &lane) {
     }
 }
 
+void unpack_lane(uint8_t *planes, uint8_t *dst, const Lane &lane) {
+    if (lane.layout == 3)
+        difference<false>(planes + lane.spans.front().offset, lane.length);
+    move_lane<false>(planes, dst, lane);
+}
+
 // Every region contributes exactly half its bytes to each plane.
 // Brotli piece boundaries are independent of the layout blocks.
 template<bool Encode>
@@ -382,7 +435,7 @@ bool arrange(const std::vector<Region> &rows, const Counts &counts,
              unsigned workers = 8, Effort effort = Effort::Standard,
              std::vector<Lane> *prepared = nullptr) {
     // This block size and the restarts at layout and group changes are
-    // part of the layout-2 format, independent of the worker count.
+    // part of layouts 2 and 3, independent of the worker count.
     constexpr size_t limit = 512u << 10;
     std::vector<Lane> lanes;
     size_t begin = 0, offset = 0;
@@ -415,6 +468,8 @@ bool arrange(const std::vector<Region> &rows, const Counts &counts,
                             // Sample the remaining high bytes after transposition.
                             const bool table_tail = i + 1 == parts && rows[begin+n-1].section == 2;
                             if (effort == Effort::Hybrid && rows[begin].group == 1) {
+                                c.table_high = plane && table_tail;
+                                c.long_history = !plane;
                                 if (!plane || table_tail) c.quick = 2;
                                 else c.sample_high = true;
                             }
@@ -542,14 +597,14 @@ bool expand(const Chunk &c, uint8_t *dst) {
 // both ranges have been decoded, including any crossed Brotli boundaries.
 struct PendingLane {
     const Lane *lane;
-    const uint8_t *input;
+    uint8_t *input;
     uint8_t *output;
     uint32_t depends;
 };
 
 static void restore_lane(void *context) {
     const auto &job = *static_cast<const PendingLane *>(context);
-    move_lane<false>(job.input, job.output, *job.lane);
+    unpack_lane(job.input, job.output, *job.lane);
 }
 
 struct LaneGroup {
@@ -631,6 +686,8 @@ static size_t encode_planes(const uint8_t *src, size_t size, uint8_t *dst, unsig
                 if (c.length < (1u << 20) || c.converter_window || c.quick == 4 ||
                     (c.quick == 1 && !c.sample_high)) continue;
                 const size_t repeats = matching_pairs(planes.get() + c.offset, c.length);
+                if (c.long_history && repeats <= kSamplePairs / 4)
+                    c.long_history = false;
                 if (c.sample_high) {
                     if (repeats >= kSamplePairs * 3 / 4) c.quick = 2;
                     else if (repeats >= kSamplePairs / 2) c.quick = 3;
@@ -646,9 +703,9 @@ static size_t encode_planes(const uint8_t *src, size_t size, uint8_t *dst, unsig
             // Give mixed high bytes a deeper search over 256 KiB. Repetitive
             // high bytes use a shorter search over twice that history.
             int window = c.sample_high && c.quick == 3 ? 18 : 22;
-            // Bound the deep dictionary search to 256 KiB. Compact mixed
+            // Bound the deep dictionary search to 512 KiB. Compact mixed
             // tables have fewer long runs and benefit from a wider search.
-            if (effort == Effort::Hybrid && c.quick == 4) window = 18;
+            if (effort == Effort::Hybrid && c.quick == 4) window = 19;
             if (effort == Effort::Hybrid && c.quick == 2 && !c.converter_window) {
                 if (c.sample_high) window = 19;
                 else if (c.length < (2u << 20)) c.quick = 3;
@@ -660,6 +717,9 @@ static size_t encode_planes(const uint8_t *src, size_t size, uint8_t *dst, unsig
                 if (c.converter_window == 20) c.quick = 4;
                 window = c.converter_window;
             }
+            // Repetitive resource data can afford a longer history.
+            if (c.table_high) { c.quick = 3; window = 19; }
+            if (c.long_history) { c.quick = 3; window = 21; }
             if (BrotliEncoderCompress(fast ? c.quick : c.quality, window, BROTLI_MODE_GENERIC, c.length,
                                       c.bytes, &stored, c.encoded.get()) && stored < c.length) {
                 c.stored = stored;
@@ -716,7 +776,7 @@ extern "C" int nop_planes_decode(const uint8_t *src, size_t stored, uint8_t *dst
             const uint32_t word = static_cast<uint32_t>(u32(src + pos));
             row.start = word & 0x0fffffffu;
             row.layout = word >> 28;
-            if (row.layout > 2) return 0;
+            if (row.layout > 3) return 0;
             pos += 4;
             if (row.start >= size || row.start % 16) return 0;
             order.push_back(&row);
@@ -750,7 +810,7 @@ extern "C" int nop_planes_decode(const uint8_t *src, size_t stored, uint8_t *dst
 #endif
         if (!parallel(chunks, 8, [&](const Chunk &c) { return expand(c, planes.get()); })) return 0;
         return parallel(lanes, 8, [&](const Lane &l) {
-            move_lane<false>(planes.get(), dst, l);
+            unpack_lane(planes.get(), dst, l);
             return true;
         });
     } catch (...) { return 0; }

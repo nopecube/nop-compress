@@ -3,6 +3,7 @@
 // Huffman tables and parallel stripe scheduler. No pixel or inverse DCT step.
 #pragma once
 #include "nop_jpeg_fast.h"
+#include <type_traits>
 
 #if defined(__APPLE__)
 #include <dispatch/dispatch.h>
@@ -82,9 +83,13 @@ inline unsigned ac_context(unsigned comp, unsigned pos, unsigned width) {
   return 6 + 18 * (comp != 0) + 3 * band + (width > 1) + (width > 3);
 }
 struct Event {
-  uint8_t symbol, context;
-  uint16_t amplitude;
+  // NJD4 has more than 256 contexts. The largest possible DC residual
+  // needs thirteen amplitude bits, leaving eleven bits for the context.
+  unsigned symbol : 8;
+  unsigned context : 11;
+  unsigned amplitude : 13;
 };
+static_assert(sizeof(Event) == 4, "event storage budget");
 struct Entry {
   uint32_t packed; // Symbol, frequency minus one and slot within the range.
 };
@@ -323,6 +328,31 @@ inline unsigned spectral(unsigned c, unsigned pos, unsigned left) {
   return band[pos] + 78 * (c != 0) + tail[left];
 }
 
+// NJD4 uses one image-wide immutable distribution for all six packets.
+// Positions index the first unfilled zigzag slot, before reading the run.
+constexpr unsigned kAc4 = 60, kBands = 21, kStride = 14 * kBands;
+constexpr unsigned kModels4 = kAc4 + 2 * kStride;
+static_assert(kModels4 <= (1u << 11), "event context overflow");
+inline unsigned spectrum(unsigned c, unsigned pos, unsigned left, unsigned width) {
+  static constexpr auto table = [] {
+    std::array<std::array<uint16_t, 64>, 64> t{};
+    for (unsigned i = 0; i < 64; ++i) {
+      unsigned band = 0;
+      for (unsigned edge : {1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 12, 14, 17, 20,
+                            24, 29, 35, 41, 49, 55})
+        band += i > edge;
+      unsigned slots = 64 - i;
+      for (unsigned n = 0; n < 64; ++n) {
+        unsigned group = (n > 1) + (n > 3) + (8 * n > slots) +
+                         (4 * n > slots) + (2 * n > slots) + (4 * n > 3 * slots);
+        t[i][n] = uint16_t(kAc4 + 14 * band + 2 * group);
+      }
+    }
+    return t;
+  }();
+  return table[pos][left] + kStride * (c != 0) + (width > 2);
+}
+
 struct Predictor {
   // At most 8192 MCUs across, at most 10 blocks per MCU. The ring
   // follows scan order and starts empty at every packet boundary.
@@ -334,6 +364,9 @@ struct Predictor {
       cursor = 0;
     unsigned mean = (prev + counts[cursor] + 1) / 2;
     return (c ? 42 : 36) + bucket(c ? (mean + last[c - 1]) / 2 : mean);
+  }
+  unsigned next4(const Scan &scan, unsigned c, unsigned prev) {
+    return kDc + 2 * (next(scan, c, prev) - kDc) + (prev != 0);
   }
   unsigned dc(unsigned c, unsigned n) {
     counts[cursor++] = uint8_t(n);
@@ -351,14 +384,17 @@ struct Range3 {
   uint16_t freq, start;
   unsigned width;
 };
-struct Writer3 {
+template <bool Shared> struct Writer {
+  static constexpr unsigned kModels = Shared ? kModels4 : counted::kModels;
+  static constexpr unsigned kAc = Shared ? kAc4 : counted::kAc;
   static constexpr unsigned kScale = kNewScale, kTotal = 1u << kScale;
   Predictor predictor;
   unsigned counts[kModels][256]{};
-  Range3 ranges[kModels][256];
+  using Ranges = Range3[256];
+  std::unique_ptr<Ranges[]> ranges;
   std::unique_ptr<Event[]> tokens;
   size_t length = 0, capacity;
-  explicit Writer3(size_t n) : tokens(new Event[2 * n]), capacity(2 * n) {}
+  explicit Writer(size_t n) : tokens(new Event[2 * n]), capacity(2 * n) {}
 
   int get(Bits &b, const Huffman &h, unsigned ctx) {
     int s = b.symbol(h);
@@ -387,7 +423,8 @@ struct Writer3 {
       if (j >= 64)
         return false;
     }
-    unsigned context = predictor.next(scan, c, prev);
+    unsigned context = Shared ? predictor.next4(scan, c, prev)
+                              : predictor.next(scan, c, prev);
     prev = unsigned(length - index - 1);
     unsigned dc = predictor.dc(c, prev);
     int delta = unpack_value(d, tokens[index - 1].amplitude);
@@ -401,15 +438,20 @@ struct Writer3 {
                           uint16_t(additional(value, width))};
     ++counts[context][prev];
     ++counts[dc][width];
+    unsigned prior = width;
     for (size_t i = index + 1; i < length; ++i) {
       Event &e = tokens[i];
-      e.context = uint8_t(spectral(c, e.context, unsigned(length - i)));
+      unsigned left = unsigned(length - i);
+      e.context = Shared ? spectrum(c, e.context, left, prior)
+                         : spectral(c, e.context, left);
+      prior = e.symbol & 15;
       ++counts[e.context][e.symbol];
     }
     return true;
   }
 
   void model(Bytes &out) {
+    ranges.reset(new Ranges[kModels]);
     for (unsigned ctx = 0; ctx < kModels; ++ctx) {
       unsigned symbols[256], active = 0, total = 0;
       for (unsigned s = 0; s < 256; ++s) {
@@ -467,8 +509,13 @@ struct Writer3 {
       }
     }
   }
-  bool encode(Bytes &out, size_t budget) {
-    model(out);
+  bool encode(Bytes &out, size_t budget, const Writer *shared = nullptr) {
+    if constexpr (!Shared) {
+      model(out);
+      shared = this;
+    } else if (!shared || !shared->ranges) {
+      return false;
+    }
     if (out.size() + 32 >= budget)
       return false;
     std::unique_ptr<uint32_t[]> buf(new uint32_t[budget / 4]);
@@ -479,7 +526,7 @@ struct Writer3 {
     // one 32-bit transfer, even for the widest DC category.
     auto push = [&](unsigned lane) {
       const Event &e = tokens[--length];
-      auto r = ranges[e.context][e.symbol];
+      auto r = shared->ranges[e.context][e.symbol];
       uint64_t x = states[lane];
       if (x >= (uint64_t(r.freq) << (kShift - r.width))) {
         if (!cursor)
@@ -511,17 +558,25 @@ struct Writer3 {
   }
 };
 
-template <bool Predicted> struct CountedReader {
+using Writer3 = Writer<false>;
+using Writer4 = Writer<true>;
+
+template <bool Predicted, bool Shared = false> struct CountedReader {
+  static constexpr unsigned kAc = Shared ? kAc4 : counted::kAc;
   static constexpr unsigned kScale = Predicted ? kNewScale : dct::kScale;
   static constexpr unsigned kTotal = 1u << kScale;
-  static constexpr unsigned kModels = Predicted ? counted::kModels : kOldModels;
+  static constexpr unsigned kModels =
+      Shared ? kModels4 : (Predicted ? counted::kModels : kOldModels);
   Predictor predictor;
-  std::unique_ptr<Entry[]> entries{new Entry[kModels * kTotal]};
+  std::unique_ptr<Entry[]> storage;
+  const Entry *entries = nullptr;
   bool active[kModels]{};
   uint64_t states[Predicted ? 4 : 2]{};
   unsigned which = 0;
   const uint8_t *p, *end;
-  bool init(const uint8_t *src, size_t n) {
+  bool tables(const uint8_t *src, size_t n) {
+    storage.reset(new Entry[kModels * kTotal]);
+    entries = storage.get();
     p = src;
     end = src + n;
     for (unsigned ctx = 0; ctx < kModels; ++ctx) {
@@ -567,7 +622,7 @@ template <bool Predicted> struct CountedReader {
                        : ((s & 15) > 10 || (!(s & 15) && s != 240)))
           return false;
         next = s + 1;
-        auto *base = entries.get() + ctx * kTotal + total;
+        auto *base = storage.get() + ctx * kTotal + total;
         for (unsigned j = 0; j < f; ++j)
           base[j] = Entry{(j << 20) | ((f - 1) << 8) | s};
         total += f;
@@ -576,6 +631,18 @@ template <bool Predicted> struct CountedReader {
         return false;
       active[ctx] = true;
     }
+    return true;
+  }
+  bool init(const uint8_t *src, size_t n, const CountedReader *shared = nullptr) {
+    if constexpr (Shared) {
+      if (!shared || !shared->entries)
+        return false;
+      entries = shared->entries;
+      std::copy_n(shared->active, kModels, active);
+      p = src;
+      end = src + n;
+    } else if (!tables(src, n))
+      return false;
     if (end - p < (Predicted ? 32 : 16) || ((end - p) & 3))
       return false;
     for (auto &x : states) {
@@ -617,7 +684,9 @@ template <bool Predicted> struct CountedReader {
              unsigned &prev) {
     if constexpr (Predicted) {
       unsigned amp = 0, first_amp = 0;
-      int n = read<true>(predictor.next(scan, c, prev), amp);
+      unsigned count = Shared ? predictor.next4(scan, c, prev)
+                              : predictor.next(scan, c, prev);
+      int n = read<true>(count, amp);
       if (n < 0)
         return false;
       prev = unsigned(n);
@@ -625,7 +694,9 @@ template <bool Predicted> struct CountedReader {
       if (width < 0)
         return false;
       predictor.width[c] = unsigned(width);
-      int first = n ? read<false>(spectral(c, 1, prev), first_amp) : 0;
+      unsigned ctx = Shared ? spectrum(c, 1, prev, unsigned(width))
+                            : spectral(c, 1, prev);
+      int first = n ? read<false>(ctx, first_amp) : 0;
       if (first < 0)
         return false;
       int delta = unpack_value(width, amp) -
@@ -639,11 +710,13 @@ template <bool Predicted> struct CountedReader {
         return false;
       if (!n)
         return true;
-      unsigned pos = 2 + (first >> 4);
+      unsigned pos = 2 + (first >> 4), prior = first & 15;
       for (unsigned left = prev - 1; left; --left) {
         if (pos >= 64)
           return false;
-        int s = read<false>(spectral(c, pos, left), amp);
+        ctx = Shared ? spectrum(c, pos, left, prior) : spectral(c, pos, left);
+        int s = read<false>(ctx, amp);
+        prior = s & 15;
         if (s < 0 || !emit.symbol(h[s], s & 15, amp))
           return false;
         pos += 1 + (s >> 4);
@@ -683,9 +756,10 @@ struct Packet {
 
 // Offsets from the probe are hints only. Parse each packet from its
 // first bit, with no resynchronization inside the real encoder.
-bool pack_packet(const Scan &scan, Packet &part, bool final) {
+bool pack_packet(const Scan &scan, Packet &part, bool final,
+                 std::unique_ptr<counted::Writer4> &writer) {
   Bits bits{part.data, part.data, part.data + part.raw};
-  auto writer = std::make_unique<counted::Writer3>(part.raw);
+  writer = std::make_unique<counted::Writer4>(part.raw);
   unsigned activity[4]{};
   const unsigned total = scan.rows * scan.cols;
   unsigned limit = part.units ? part.units : total;
@@ -712,16 +786,20 @@ bool pack_packet(const Scan &scan, Packet &part, bool final) {
       if (part.units && i != limit)
         return false;
       part.units = i;
-      return writer->encode(part.wire, part.raw);
+      return true;
     }
   }
   return false;
 }
 
 template <typename Decoder>
-bool unpack_packet(const Scan &scan, const Codes &codes, const Packet &part) {
+bool unpack_packet(const Scan &scan, const Codes &codes, const Packet &part,
+                   const Decoder *models = nullptr) {
   auto decoder = std::make_unique<Decoder>();
-  if (!decoder->init(part.data, part.stored))
+  if constexpr (std::is_same_v<Decoder, counted::CountedReader<true, true>>) {
+    if (!decoder->init(part.data, part.stored, models))
+      return false;
+  } else if (!decoder->init(part.data, part.stored))
     return false;
   Emit emit{part.output, part.output + part.raw};
   unsigned activity[4]{};
@@ -796,7 +874,7 @@ int nearby_cut(const Scan &scan, const uint8_t *base, int end, int target) {
 
 bool pack_scan(const uint8_t *data, int end, unsigned workers, const Scan &scan,
                const int *positions, int n, int bpr, bool guess,
-               std::array<Packet, kStripCount> &packets) {
+               std::array<Packet, kStripCount> &packets, Bytes &tables) {
   std::array<Cut, kStripCount + 1> cuts{};
   if (guess) {
     int head = positions[1];
@@ -822,14 +900,28 @@ bool pack_scan(const uint8_t *data, int end, unsigned workers, const Scan &scan,
     p.raw = size;
     p.data = data + cuts[i].offset;
   }
+  std::array<std::unique_ptr<counted::Writer4>, kStripCount> writers;
   if (!schedule(packets.size(), workers, [&](size_t i) {
-        return pack_packet(scan, packets[i], i + 1 == packets.size());
+        return pack_packet(scan, packets[i], i + 1 == packets.size(), writers[i]);
       }))
     return false;
   unsigned total = 0;
   for (const auto &p : packets)
     total += p.units;
-  return total == scan.cols * scan.rows;
+  if (total != scan.cols * scan.rows)
+    return false;
+  // Finish parsing before aggregating counts. Only the immutable range
+  // tables are read across workers in the second pass.
+  auto &shared = *writers[0];
+  for (unsigned ctx = 0; ctx < counted::kModels4; ++ctx)
+    for (size_t i = 1; i < writers.size(); ++i)
+      for (unsigned s = 0; s < 256; ++s)
+        shared.counts[ctx][s] += writers[i]->counts[ctx][s];
+  tables.clear();
+  shared.model(tables);
+  return schedule(packets.size(), workers, [&](size_t i) {
+    return writers[i]->encode(packets[i].wire, packets[i].raw, &shared);
+  });
 }
 
 // A flat scan can repeat the same few bytes thousands of times. Even a
@@ -866,6 +958,8 @@ bool prefer_blocks(const uint8_t *data, size_t size, size_t packed) {
 } // namespace dct
 } // namespace
 
+#include "nop_jpeg_progressive.h"
+
 extern "C" int nr_encode_dct(const uint8_t *data, size_t size, size_t limit,
                              unsigned workers, uint8_t **out,
                              size_t *length) noexcept {
@@ -889,27 +983,30 @@ extern "C" int nr_encode_dct(const uint8_t *data, size_t size, size_t limit,
     int bpr = 0;
     int n = scan_rows(data, int(end), pos.data(), int(pos.size()), restart, bpr,
                       scan, false, true);
-    if (n < 4 || size_t(pos[1]) > kMaxHeader)
+    if (n < 4)
+      return progressive::encode(data, size, limit, workers, out, length);
+    if (size_t(pos[1]) > kMaxHeader)
       return 0;
     dct::Codes codes;
     if (!codes.build(scan))
       return 0;
     std::array<dct::Packet, kStripCount> packets;
+    Bytes tables;
     if (!dct::pack_scan(data, int(end), workers, scan, pos.data(), n, bpr,
-                        !restart, packets)) {
+                        !restart, packets, tables)) {
       if (restart)
         return 0;
       Scan full;
       n = scan_rows(data, int(end), pos.data(), int(pos.size()), restart, bpr,
                     full);
       if (n < 14 || !dct::pack_scan(data, int(end), workers, full, pos.data(),
-                                    n, bpr, false, packets))
+                                    n, bpr, false, packets, tables))
         return 0;
     }
-    Bytes hdr{'N', 'J', 'D', '3'};
+    Bytes hdr{'N', 'J', 'D', '4'};
     push_word(hdr, pos[1]);
     push_word(hdr, uint32_t(size - end));
-    size_t total = size_t(pos[1]) + (size - end);
+    size_t total = size_t(pos[1]) + (size - end) + tables.size();
     for (const auto &p : packets) {
       push_word(hdr, p.units);
       push_word(hdr, uint32_t(p.raw));
@@ -931,6 +1028,8 @@ extern "C" int nr_encode_dct(const uint8_t *data, size_t size, size_t limit,
     p += pos[1];
     memcpy(p, data + end, size - end);
     p += size - end;
+    memcpy(p, tables.data(), tables.size());
+    p += tables.size();
     for (const auto &packet : packets) {
       memcpy(p, packet.wire.data(), packet.wire.size());
       p += packet.wire.size();
@@ -951,11 +1050,16 @@ extern "C" int nr_decode_dct(const uint8_t *src, size_t n, size_t expected,
     *out = nullptr;
   if (length)
     *length = 0;
+  if (src && out && length && n >= 5 && !memcmp(src, "NJP1", 4)) {
+    try {
+      return progressive::decode(src, n, expected, peak, out, length);
+    } catch (...) { return 0; }
+  }
   if (!src || !out || !length || n < hdr || n >= expected ||
       expected < (256u << 10) || expected > dct::kImage ||
       peak < expected + dct::kWorkspace ||
       (memcmp(src, "NJD1", 4) && memcmp(src, "NJD2", 4) &&
-       memcmp(src, "NJD3", 4)))
+       memcmp(src, "NJD3", 4) && memcmp(src, "NJD4", 4)))
     return 0;
   const bool counted = src[3] != '1';
   try {
@@ -972,6 +1076,14 @@ extern "C" int nr_decode_dct(const uint8_t *src, size_t n, size_t expected,
     if (!codes.build(scan))
       return 0;
     size_t pos = hdr + head + tail, raw = head;
+    using Shared = dct::counted::CountedReader<true, true>;
+    std::unique_ptr<Shared> models;
+    if (src[3] == '4') {
+      models = std::make_unique<Shared>();
+      if (!models->tables(src + pos, n - pos))
+        return 0;
+      pos = size_t(models->p - src);
+    }
     unsigned unit = 0;
     const unsigned total = scan.rows * scan.cols;
     std::array<dct::Packet, kStripCount> packets;
@@ -1012,6 +1124,8 @@ extern "C" int nr_decode_dct(const uint8_t *src, size_t n, size_t expected,
           using namespace dct;
           if (!counted)
             return unpack_packet<Reader>(scan, codes, packets[i]);
+          if (models)
+            return unpack_packet<Shared>(scan, codes, packets[i], models.get());
           if (src[3] == '3')
             return unpack_packet<dct::counted::CountedReader<true>>(
                 scan, codes, packets[i]);

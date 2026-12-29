@@ -41,7 +41,7 @@ def encoder(first, size, mode="balanced"):
     if mode in ("fast", "hybrid"):
         if mode == "hybrid" and 256 << 10 <= size <= 8 << 20 and first.startswith(b"\xff\xd8\xff"):
             import nop_repack
-            if hasattr(nop_repack._native, "encode_dct") and not nop_repack.prefer_literal(first, size):
+            if hasattr(nop_repack._native, "encode_dct"):
                 return JPEG, _hybrid_jpeg
             return None
         if first.startswith(b"\0\1\0\0") and 256 << 10 <= size <= 32 << 20:

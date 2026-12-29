@@ -137,7 +137,8 @@ extern "C" int nr_decode(const uint8_t* data, size_t size,
   if (output_size) *output_size = 0;
   if (data && size >= 4 && size <= max_input && max_peak <= kMaxPeak &&
       (!std::memcmp(data, "NJD1", 4) || !std::memcmp(data, "NJD2", 4) ||
-       !std::memcmp(data, "NJD3", 4)))
+       !std::memcmp(data, "NJD3", 4) || !std::memcmp(data, "NJD4", 4) ||
+       !std::memcmp(data, "NJP1", 4)))
     return nr_decode_dct(data, size, expected_size, max_peak, output, output_size);
   if (data && size >= 4 && size <= max_input &&
       (!std::memcmp(data, "NJS1", 4) || !std::memcmp(data, "NJS2", 4)))

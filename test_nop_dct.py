@@ -46,7 +46,7 @@ class ParallelDCT(unittest.TestCase):
         for data in (mixed_coefficients_jpeg(), restart_image()):
             native = nop_repack._native
             encoded = native.encode_dct(data, len(data), 1)
-            self.assertEqual(encoded[:4], b"NJD3")
+            self.assertEqual(encoded[:4], b"NJD4")
             self.assertLess(len(encoded), len(data))
             for workers in (2, 4, 6):
                 self.assertEqual(native.encode_dct(data, len(encoded), workers), encoded)
@@ -71,12 +71,16 @@ class ParallelDCT(unittest.TestCase):
         head, tail = struct.unpack_from("<II", frame, 4)
         start = 84 + head + tail
         pos = start
-        for _ in range(204):
+        for _ in range(648):
             symbols = frame[pos]
             pos += 1
             for _ in range(symbols):
                 tag = frame[pos]
                 pos += 1 + (tag >> 5 == 7) + ((tag & 31) >= 28)
+        # Tables are shared once and are outside all packet lengths.
+        sizes = [struct.unpack_from("<I", frame, 20 + i * 12)[0] for i in range(6)]
+        self.assertEqual(pos + sum(sizes), len(frame))
+        self.assertTrue(all(n >= 32 and n % 4 == 0 for n in sizes))
         for offset, count in ((4, 4), (12, 4), (16, 4), (20, 4), (84, 2),
                               (start, 1), (pos, 8), (pos + 8, 8),
                               (pos + 16, 8), (pos + 24, 8)):
@@ -114,10 +118,10 @@ class ParallelDCT(unittest.TestCase):
                         for d, x in blocks)
         image = header + scan.replace(b"\xff", b"\xff\x00") + b"\xff\xd9"
         frame = nop_repack._native.encode_dct(image, len(image), 6)
-        self.assertEqual(frame[:4], b"NJD3")
+        self.assertEqual(frame[:4], b"NJD4")
         self.assertEqual(nop_repack.decode(frame, len(image)), image)
 
-    def test_njd1_and_njd2_read_only_compatibility(self):
+    def test_older_packets_remain_readable(self):
         # A deterministic old-style packet for all-zero coefficients. Each
         # block uses a 16-bit DC zero and a 16-bit end-of-block Huffman code.
         def marker(tag, data):
@@ -140,6 +144,12 @@ class ParallelDCT(unittest.TestCase):
         packet = b"".join(b"\x01\x0f\x00\x08" if c in (0, 3, 6, 18) else b"\0"
                           for c in range(102)) + struct.pack("<QQ", 1 << 24, 1 << 24)
         encoded = (b"NJD2" + struct.pack("<II", len(header), 0) +
+                   struct.pack("<III", rows * 512, span, len(packet)) * 6 + header + packet * 6)
+        self.assertEqual(nop_repack.decode(encoded, len(expected)), expected)
+
+        packet = b"".join(b"\x01\x1f\xff" if c in (0, 18, 36, 42) else b"\0"
+                          for c in range(204)) + struct.pack("<4Q", *([1 << 24] * 4))
+        encoded = (b"NJD3" + struct.pack("<II", len(header), 0) +
                    struct.pack("<III", rows * 512, span, len(packet)) * 6 + header + packet * 6)
         self.assertEqual(nop_repack.decode(encoded, len(expected)), expected)
 
@@ -181,7 +191,7 @@ class ParallelDCT(unittest.TestCase):
                 nop_archive.pack(src, archive, "hybrid", workers=3, compatible=compatible)
                 stats = nop_archive.verify(archive, stats=True)
                 self.assertEqual(15 in stats["blocks"], not compatible)
-                self.assertEqual(b"NJD3" in archive.read_bytes(), not compatible)
+                self.assertEqual(b"NJD4" in archive.read_bytes(), not compatible)
                 out = Path(tmp) / f"restored-{compatible}"
                 nop_archive.unpack(archive, out)
                 self.assertEqual(out.read_bytes(), src.read_bytes())

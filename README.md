@@ -62,15 +62,15 @@ Copyright © NOPECUBE LLC. The GPL-covered materials come without any warranty, 
 
 ## Compression and speed
 
-Try **Hybrid** in the 1.8.12 development source with `python3 nop.py c Project -m hybrid -o Project.nop`. With the [optional native codecs](BUILD.md#optional-native-acceleration), Hybrid can encode quantized JPEG coefficients in parallel, model TrueType instructions using the previous three bytes and split related Mach-O slices into eight packets. On macOS, both Fast and Hybrid now start rebuilding ICU data while the remaining parts decompress.
+Try **Hybrid** in the 1.8.13 development source with `python3 nop.py c Project -m hybrid -o Project.nop`. The [optional native codecs](BUILD.md#optional-native-acceleration) share probability tables across baseline JPEG packets, encode selected progressive scans independently and store differences between adjacent values in ICU tables. Every selected transformation is reversible.
 
-Three-byte TrueType contexts and paired Mach-O packets require the 1.8.12 reader with the corresponding codecs. The ICU and JPEG layouts are unchanged from 1.8.11. Use `--compatible` when sharing unencrypted archives with older installations. The Microsoft Store app and the GitHub 1.8.7 downloads are unchanged.
+The new `NJD4` and `NJP1` JPEG frames and ICU `NSI2` layout 3 require the 1.8.13 reader with the relevant native codecs. Earlier frame types remain readable. Use `--compatible` to share unencrypted archives with older installations. The Microsoft Store app and GitHub 1.8.7 downloads are unchanged.
 
-On our **171-file folder**, Hybrid used **57,538,428 bytes**, compared with 57,692,599 for Hybrid 1.8.11 and 53,422,428 for Maximum. Hybrid packed the folder in 0.1432 s and extracted it in 0.1319 s. Fast took 0.0936 s and 0.1249 s, respectively.
+On our **171-file folder**, Hybrid used **57,041,891 bytes**, compared with 57,538,428 for Hybrid 1.8.12 and 53,422,428 for Maximum. Hybrid packed the folder in 0.1665 s and extracted it in 0.1489 s. Fast took 0.0997 s and 0.1232 s, respectively.
 
-Hybrid used more space than Maximum and took longer than Fast in both directions on this folder. These are median times from 51 folder rounds for Fast and Hybrid on one Mac with the native launcher. We also measured Maximum and Hybrid 1.8.11 in three rounds. Every restored file matched the original by SHA-256. A [three-round recheck](BENCHMARKS.md#final-build-recheck) after a TrueType fallback fix reproduced every NOP archive byte for byte. The Python CLI and published packages may give different results.
+These are medians from 51 Fast and Hybrid folder rounds on one Mac with the native launcher. We measured Maximum and the previous Hybrid build in three complete rounds. Every restored file matched the original by SHA-256. Results from the Python CLI and distributed applications may differ.
 
-[All three workloads and test methods](BENCHMARKS.md#hybrid-pipeline-comparison) · [Round totals](docs/pipeline-rounds.csv) · [Earlier Hybrid results](BENCHMARKS.md#hybrid-prediction-comparison) · [Five alternatives](BENCHMARKS.md#source-build-comparison)
+[All three workloads and test methods](BENCHMARKS.md#hybrid-jpeg-and-icu-comparison) · [Round totals](docs/spectrum-rounds.csv) · [Earlier Hybrid results](BENCHMARKS.md#hybrid-pipeline-comparison) · [Five alternatives](BENCHMARKS.md#source-build-comparison)
 
 ## NOP 1.8.7 downloads and benchmarks
 
