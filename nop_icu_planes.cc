@@ -25,11 +25,11 @@ size_t u32(const uint8_t *p) { return u16(p) | (u16(p + 2) << 16); }
 void put16(uint8_t *p, size_t v) { p[0] = uint8_t(v); p[1] = uint8_t(v >> 8); }
 void put32(uint8_t *p, size_t v) { put16(p, v); put16(p + 2, v >> 16); }
 
+// The format caps inputs at 64 MiB. Keep the sortable index compact.
 struct Region {
-    size_t start, length = 0, group = 0;
     std::string_view name, directory;
-    uint32_t type = 0, section = 1;
-    uint8_t page = 0;
+    uint32_t start = 0, length = 0, type = 0;
+    uint8_t group = 0, section = 1, page = 0;
 };
 
 // ResB packs keys, 16-bit strings and 32-bit tables into a single item.
@@ -96,8 +96,9 @@ bool classify(const uint8_t *src, size_t size, std::vector<Region> &rows, Counts
     if (!count || count >= kRecords || count > (size - base - 4) / 8) return false;
     const size_t toc_end = base + 4 + count * 8;
     size_t names_end = toc_end, names_size = 0;
-    rows.reserve(count + 1);
+    rows.reserve(std::min(2 * count + 1, kRecords));
     rows.push_back(Region{});
+    bool ordered = true;
     for (size_t i = 0; i < count; ++i) {
         const uint8_t *entry = src + base + 4 + 8 * i;
         size_t key = base + u32(entry), pos = base + u32(entry + 4);
@@ -113,14 +114,21 @@ bool classify(const uint8_t *src, size_t size, std::vector<Region> &rows, Counts
         row.name = std::string_view(reinterpret_cast<const char *>(src + key), end - key);
         auto slash = row.name.rfind('/');
         if (slash != std::string_view::npos) row.directory = row.name.substr(0, slash);
+        // Adjacent names commonly share a directory. Reuse its view so the
+        // section sort can skip repeated prefix comparisons.
+        if (row.directory == rows.back().directory) row.directory = rows.back().directory;
+        if (pos <= rows.back().start) ordered = false;
         rows.push_back(row);
     }
-    std::sort(rows.begin() + 1, rows.end(), [](const Region &a, const Region &b) {
-        return a.start == b.start ? a.name < b.name : a.start < b.start;
-    });
-    rows.erase(std::unique(rows.begin(), rows.end(), [](const Region &a, const Region &b) {
-        return a.start == b.start;
-    }), rows.end());
+    // Only a strictly increasing table can skip alias resolution.
+    if (!ordered) {
+        std::sort(rows.begin() + 1, rows.end(), [](const Region &a, const Region &b) {
+            return a.start == b.start ? a.name < b.name : a.start < b.start;
+        });
+        rows.erase(std::unique(rows.begin(), rows.end(), [](const Region &a, const Region &b) {
+            return a.start == b.start;
+        }), rows.end());
+    }
     if (rows[1].start < names_end) return false;
     for (size_t i = 0; i < rows.size(); ++i) {
         Region &row = rows[i];
@@ -149,7 +157,10 @@ bool classify(const uint8_t *src, size_t size, std::vector<Region> &rows, Counts
         if (a.section != b.section) return a.section < b.section;
         if (a.type != b.type) return a.type < b.type;
         if (a.page != b.page) return a.page < b.page;
-        if (a.directory != b.directory) return a.directory < b.directory;
+        if (a.directory.data() != b.directory.data() || a.directory.size() != b.directory.size()) {
+            const int cmp = a.directory.compare(b.directory);
+            if (cmp) return cmp < 0;
+        }
         if (fast && a.length != b.length) return a.length < b.length;
         if (a.length / 4096 != b.length / 4096) return a.length < b.length;
         return a.name < b.name;
@@ -196,14 +207,14 @@ static void transpose(const uint8_t *__restrict input, uint8_t *__restrict outpu
 // Repeated high bytes let the longer match search skip most of the input.
 // Sample at most 512 adjacent pairs in a resource or converter plane.
 constexpr size_t kSamplePairs = 512;
-bool long_runs(const uint8_t *p, size_t length, size_t minimum) {
-    if (length < kSamplePairs * 2) return false;
+size_t matching_pairs(const uint8_t *p, size_t length) {
+    if (length < kSamplePairs * 2) return 0;
     size_t equal = 0;
     for (size_t i = 0; i < kSamplePairs; ++i) {
         size_t pos = i * length / kSamplePairs;
         equal += p[pos] == p[pos + 1];
     }
-    return equal >= minimum;
+    return equal;
 }
 
 struct Lane {
@@ -299,6 +310,7 @@ bool parallel(std::vector<Job> &chunks, unsigned workers, Fn run) {
     // Schedule large chunks first. On decode, include the compressed length
     // so the harder plane of an equal-sized pair does not start last.
     std::vector<Job *> order;
+    order.reserve(chunks.size());
     for (Job &c : chunks) order.push_back(&c);
     std::stable_sort(order.begin(), order.end(), [](const Job *a, const Job *b) {
         return a->cost() > b->cost();
@@ -356,9 +368,19 @@ static size_t encode_planes(const uint8_t *src, size_t size, uint8_t *dst, unsig
             c.encoded.reset(new uint8_t[c.length]);
             size_t stored = c.length;
             c.bytes = planes.get() + c.offset;
-            if (c.sample_high && long_runs(c.bytes, c.length, kSamplePairs * 3 / 4)) c.quick = 2;
+            if (c.sample_high) {
+                // A mixed plane can have short repeats across several scripts.
+                // Search two candidates there. One suffices for long runs.
+                const size_t matches = matching_pairs(c.bytes, c.length);
+                if (matches >= kSamplePairs * 3 / 4) c.quick = 2;
+                else if (matches >= kSamplePairs / 2) c.quick = 3;
+            }
+            // Bound the quality-2 history to 1 MiB in Hybrid. Repetitive
+            // text high bytes use half that. Converters keep their own window.
             int window = 22;
-            if (c.converter_window && long_runs(c.bytes, c.length, kSamplePairs / 8)) {
+            if (effort == Effort::Hybrid && c.quick == 2 && !c.converter_window)
+                window = c.sample_high ? 19 : 20;
+            if (c.converter_window && matching_pairs(c.bytes, c.length) >= kSamplePairs / 8) {
                 c.quick = 4;
                 window = c.converter_window;
             }
@@ -409,6 +431,7 @@ extern "C" int nop_planes_decode(const uint8_t *src, size_t stored, uint8_t *dst
         if (!counts[0] || n <= counts[0] || n > kRecords || n > (stored - kHeader) / 4) return 0;
         std::vector<Region> rows(n);
         std::vector<Region *> order;
+        order.reserve(n);
         size_t pos = kHeader;
         for (auto &row : rows) {
             row.start = u32(src + pos);

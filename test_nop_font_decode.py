@@ -105,6 +105,29 @@ class NativeFontSplit(unittest.TestCase):
         with patch.object(nop_repack._native, "decode_font", return_value=None):
             self.assertEqual(nop_font.decode(frame, len(raw)), raw)
 
+    def test_hint_compaction_keeps_operands_out_of_opcode_stream(self):
+        # A byte matching a PUSH within a literal must never start a new
+        # instruction. Exercise every opcode, both count extremes and the
+        # final short push where no input remains for a wider read.
+        instructions = bytearray()
+        for op in range(256):
+            if op in (64, 65):
+                for count in (0, 255):
+                    instructions.extend((op, count))
+                    instructions.extend(b"\xb8" * (count << (op & 1)))
+            else:
+                instructions.append(op)
+                if 176 <= op <= 191:
+                    instructions.extend(b"\x40" * (((op & 7) + 1) << (op >= 184)))
+        instructions.extend(b"\xb0\xbf")
+        head = struct.pack(">hhhhhHH", 1, 0, 0, 0, 0, 1, len(instructions))
+        raw = bytes(self._repeated_glyph(head + instructions + b"\x39\x01", 256))
+        start, length, lanes = nop_font._split(raw)
+        self.assertEqual(nop_repack._native.split_font(raw, start, length), lanes)
+        frame = nop_repack._native.encode_font_fast(raw, 1)
+        self.assertIsNotNone(frame)
+        self.assertEqual(nop_repack._native.decode_font(frame, len(raw)), raw)
+
     def test_vector_flags_repeat_boundaries_and_short_pushes(self):
         # Include every coordinate width and unused high bit. Place runs on
         # either side of a 16-byte batch and an incomplete final batch.

@@ -151,7 +151,11 @@ bool encode_part(EncodePart& part, const Bytes& lane) {
   uint8_t* output = part.packed.get();
   if (part.length == lane.size()) {
     const size_t capacity = part.stored;
-    return BrotliEncoderCompress(part.quality, part.window, BROTLI_MODE_GENERIC,
+    // The compact table lane retains its original font layout. Other
+    // lanes have already been transformed into independent byte streams.
+    const auto mode = part.lane == 0 && part.quality == 4
+                          ? BROTLI_MODE_FONT : BROTLI_MODE_GENERIC;
+    return BrotliEncoderCompress(part.quality, part.window, mode,
                                  part.length, input, &part.stored, output) &&
            part.stored && part.stored <= capacity;
   }
@@ -254,52 +258,67 @@ void append(Bytes& lane, const uint8_t* p, size_t n) {
   lane.insert(lane.end(), p, p + n);
 }
 
-// The wire format treats all glyphs as one continuous bytecode stream.
-// A PUSH can straddle glyph boundaries; do not restart parsing at a boundary.
-bool split_hints(const Bytes& hints, Bytes* fields) {
-  // Every instruction consumes at least one byte. Write opcodes directly
-  // into their bounded destination and trim the unused tail once.
-  fields[9].resize(hints.size());
+// A zero entry is an ordinary opcode. Fixed PUSH instructions carry a count
+// in the low nibble. NPUSHB and NPUSHW read it from the following byte.
+constexpr unsigned kWord = 16;
+constexpr unsigned kVariable = 32;
+constexpr std::array<uint8_t, 256> push_widths() {
+  std::array<uint8_t, 256> table{};
+  table[64] = kVariable;
+  table[65] = kVariable | kWord;
+  for (unsigned i = 0; i < 8; ++i) {
+    table[176 + i] = i + 1;
+    table[184 + i] = kWord | (i + 1);
+  }
+  return table;
+}
+constexpr auto kPush = push_widths();
+
+// A PUSH can straddle glyph boundaries. Compact the entire stream in place.
+// The write offset never overtakes the read offset.
+bool split_hints(Bytes& hints, Bytes* fields) {
   fields[11].resize(hints.size());
   size_t values = 0;
   fields[10].reserve(hints.size() / 32);
   fields[12].reserve(hints.size() / 16);
   fields[13].reserve(hints.size() / 16);
   size_t pos = 0, ops = 0;
-  while (pos < hints.size()) {
-    uint8_t op = hints[pos++];
-    fields[9][ops++] = op;
-    size_t n;
-    if (op == 64 || op == 65) {
-      if (pos == hints.size()) return false;
-      n = hints[pos++];
+  auto* opcodes = hints.data();
+  auto* output = fields[11].data();
+  const size_t size = hints.size();
+  while (pos < size) {
+    uint8_t op = opcodes[pos++];
+    opcodes[ops++] = op;
+    const unsigned width = kPush[op];
+    if (!width) continue;
+    size_t n = width & 15;
+    if (width & kVariable) {
+      if (pos == size) return false;
+      n = opcodes[pos++];
       fields[10].push_back(static_cast<uint8_t>(n));
-    } else if (op >= 176 && op <= 191) {
-      n = (op & 7) + 1;
-    } else {
-      continue;
     }
-    if (op == 65 || op >= 184) {
-      if (2 * n > hints.size() - pos) return false;
+    if (width & kWord) {
+      if (2 * n > size - pos) return false;
       for (size_t j = 0; j < n; ++j) {
-        fields[12].push_back(hints[pos++]);
-        fields[13].push_back(hints[pos++]);
+        fields[12].push_back(opcodes[pos++]);
+        fields[13].push_back(opcodes[pos++]);
       }
     } else {
-      if (n > hints.size() - pos) return false;
+      if (n > size - pos) return false;
       // Fixed byte pushes are at most eight bytes. The destination is
-      // hints.size() bytes and values <= pos. Future pushes overwrite
+      // size bytes and values <= pos. Future pushes overwrite
       // any unused suffix, and the final resize drops the remainder.
-      if (n <= 8 && hints.size() - pos >= 8)
-        std::memcpy(fields[11].data() + values, hints.data() + pos, 8);
+      if (n <= 8 && size - pos >= 8)
+        std::memcpy(output + values, opcodes + pos, 8);
       else
-        std::memcpy(fields[11].data() + values, hints.data() + pos, n);
+        std::memcpy(output + values, opcodes + pos, n);
       pos += n;
       values += n;
     }
   }
   fields[11].resize(values);
-  fields[9].resize(ops);
+  hints.resize(ops);
+  fields[9].swap(hints);
   return true;
 }
 
@@ -326,17 +345,15 @@ bool join_hints(const Lane* fields, uint8_t* out) {
   for (size_t i = 0; i < ops.size; ++i) {
     uint8_t op = ops.data[i];
     *out++ = op;
-    size_t n;
-    if (op == 64 || op == 65) {
+    const unsigned width = kPush[op];
+    if (!width) continue;
+    size_t n = width & 15;
+    if (width & kVariable) {
       if (ci >= counts.size) return false;
       n = counts.data[ci++];
       *out++ = static_cast<uint8_t>(n);
-    } else if (op >= 176 && op <= 191) {
-      n = (op & 7) + 1;
-    } else {
-      continue;
     }
-    if (op == 65 || op >= 184) {
+    if (width & kWord) {
       if (n > hi.size - wi) return false;
       for (size_t j = 0; j < n; ++j, ++wi) {
         *out++ = hi.data[wi];
@@ -371,16 +388,10 @@ void operand_sizes(void* context, size_t index) {
   const Lane& counts = lanes[1];
   size_t ci = 0, values = 0, words = 0;
   for (size_t i = 0; i < ops.size; ++i) {
-    unsigned op = ops.data[i];
-    if ((op >> 1) == 32) {
-      const unsigned n = counts.data[ci++];
-      if (op == 64) values += n;
-      else words += n;
-    } else {
-      const unsigned n = (op & 7) + 1;
-      values += (op >> 3) == 22 ? n : 0;
-      words += (op >> 3) == 23 ? n : 0;
-    }
+    const unsigned width = kPush[ops.data[i]];
+    const unsigned n = (width & kVariable) ? counts.data[ci++] : (width & 15);
+    values += (width & kWord) ? 0 : n;
+    words += (width & kWord) ? n : 0;
   }
   lanes[2].size = values;
   lanes[3].size = lanes[4].size = words;
@@ -746,9 +757,10 @@ static size_t encode_font(const uint8_t* data, size_t size, uint8_t* dst,
         constexpr size_t target = 2u << 20;
         parts = std::min<size_t>(kOpcodeParts, (n + target - 1) / target);
       }
-      // Keep small metadata local. Larger coordinate and operand lanes
-      // can exploit longer matches without a deeper quality search.
-      if (i == 6 || i == 7 || i == 11) window = 21;
+      // Keep metadata local. Use longer matches on related flags and
+      // coordinates while leaving the byte-operand window at 1 MiB.
+      if (i == 0) window = 15;
+      if (i == 5 || i == 6 || i == 7) window = 21;
     }
     for (unsigned j = 0; j < parts; ++j) {
       auto& part = jobs.parts[jobs.count];

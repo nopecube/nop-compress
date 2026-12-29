@@ -64,11 +64,11 @@ Copyright © NOPECUBE LLC. The GPL-covered materials come without any warranty, 
 
 Try **Hybrid** from source with `python3 nop.py c Project -m hybrid -o Project.nop`. With the [optional native codecs](BUILD.md#optional-native-acceleration), Hybrid looks for repeated bytes in ICU conversion tables and repeated instructions in TrueType fonts. On macOS it also samples JPEG blocks for uneven bit frequencies and can compress parts of large text files, binary records, TAR files, fonts and universal executables in parallel.
 
-On our **171-file folder**, the new Hybrid build used **61,576,867 bytes**, down from 61,898,749. It took 0.1269 s to pack and 0.1234 s to extract. Fast took 0.1003 s and 0.1243 s. Maximum made the smallest archive at 53,422,428 bytes.
+On our **171-file folder**, the new Hybrid build used **61,525,983 bytes**, down from 61,576,867. It took 0.1494 s to pack and 0.1286 s to extract. Fast took 0.1165 s and 0.1288 s. Maximum made the smallest archive at 53,422,428 bytes.
 
-We report median times from 51 folder rounds for Fast and Hybrid and three for Maximum on one Mac with the native launcher. All file hashes matched. The Python CLI and published downloads may give different results.
+We report median times from 51 folder rounds for Fast and Hybrid and three for Maximum on one Mac with the native launcher. Results depend on system load. All file hashes matched. The Python CLI and published downloads may give different results.
 
-[See all three workloads and methods](BENCHMARKS.md#hybrid-codec-comparison) · [Round totals](docs/residual-rounds.csv) · [Earlier Hybrid results](BENCHMARKS.md#hybrid-on-mixed-data) · [Five alternatives](BENCHMARKS.md#source-build-comparison)
+[See all three workloads and methods](BENCHMARKS.md#hybrid-resource-comparison) · [Round totals](docs/velocity-rounds.csv) · [Earlier Hybrid results](BENCHMARKS.md#hybrid-codec-comparison) · [Five alternatives](BENCHMARKS.md#source-build-comparison)
 
 ## NOP 1.8.7 downloads and benchmarks
 

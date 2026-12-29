@@ -112,6 +112,22 @@ class ResourcePlanes(unittest.TestCase):
 
     @unittest.skipUnless(hasattr(nop_repack._native, "encode_stream_hybrid"),
                          "hybrid native resource codec not built")
+    def test_hybrid_ordered_index_with_and_without_adjacent_aliases(self):
+        hybrid = nop_repack._native.encode_stream_hybrid
+        starts = [1024, 5 << 20, 12 << 20, 13 << 20]
+        for offsets in (starts, [starts[0], starts[1], *starts[1:]]):
+            with self.subTest(entries=len(offsets)):
+                data = bytearray(self.raw)
+                struct.pack_into("<I", data, 32, len(offsets))
+                for i, start in enumerate(offsets):
+                    struct.pack_into("<I", data, 40 + 8*i, start - 32)
+                raw = bytes(data)
+                frame = hybrid(raw, 4)
+                self.assertEqual(struct.unpack_from("<4H", frame, 4), (2, 1, 1, 1))
+                self.assertEqual(codec.decode(frame, len(raw)), raw)
+
+    @unittest.skipUnless(hasattr(nop_repack._native, "encode_stream_hybrid"),
+                         "hybrid native resource codec not built")
     def test_hybrid_converter_windows_and_noisy_fallback(self):
         hybrid = nop_repack._native.encode_stream_hybrid
         frame = hybrid(self.raw, 4)
@@ -134,6 +150,23 @@ class ResourcePlanes(unittest.TestCase):
         frame = hybrid(raw, 1)
         self.assertEqual(frame, hybrid(raw, 8))
         self.assertEqual(codec.decode(frame, len(raw)), raw)
+
+    @unittest.skipUnless(hasattr(nop_repack._native, "encode_stream_hybrid"),
+                         "hybrid native resource codec not built")
+    def test_hybrid_mixed_high_bytes_keep_one_order_across_worker_counts(self):
+        # A resource with short UTF-16 page runs interleaved with changes.
+        # Make the high-byte plane repeat about two thirds of adjacent pairs.
+        data = bytearray(self.raw)
+        start, end = 1024 + 16, 5 << 20
+        count = (end - start) // 2
+        pages = bytes(i % 17 for i in range(256))
+        pattern = bytes(b for b in pages for _ in range(3))
+        data[start+1:end:2] = (pattern * (1 + count // len(pattern)))[:count]
+        raw = bytes(data)
+        hybrid = nop_repack._native.encode_stream_hybrid
+        result = hybrid(raw, 1)
+        self.assertEqual(result, hybrid(raw, 8))
+        self.assertEqual(codec.decode(result, len(raw)), raw)
 
     @unittest.skipUnless(hasattr(nop_repack._native, "encode_stream_hybrid"),
                          "hybrid native resource codec not built")
