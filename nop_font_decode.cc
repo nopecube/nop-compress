@@ -103,7 +103,8 @@ void store32(uint8_t* p, uint32_t n) {
 struct EncodeJobs {
   std::array<unsigned, kLanes> order;
   std::array<Bytes, kLanes> raw;
-  std::array<Bytes, kLanes> packed;
+  std::array<std::unique_ptr<uint8_t[]>, kLanes> packed;
+  std::array<size_t, kLanes> stored{};
   std::atomic<unsigned> next{0};
   std::atomic<bool> ok{true};
 };
@@ -117,13 +118,16 @@ void encode_worker(void* ctx, size_t) {
     auto& input = jobs.raw[i];
     auto& output = jobs.packed[i];
     if (input.empty()) continue;
-    size_t stored = output.size();
-    if (!BrotliEncoderCompress(0, 20, BROTLI_MODE_GENERIC, input.size(), input.data(),
-                               &stored, output.data()) || !stored || stored > output.size()) {
+    size_t stored = jobs.stored[i];
+    // Keep the largest instruction streams on the shortest search. The
+    // independent outline and metadata streams can use the next level.
+    const int quality = (i == 9 || i == 11) ? 0 : 1;
+    if (!BrotliEncoderCompress(quality, 20, BROTLI_MODE_GENERIC, input.size(), input.data(),
+                               &stored, output.get()) || !stored || stored > jobs.stored[i]) {
       jobs.ok.store(false, std::memory_order_relaxed);
       return;
     }
-    output.resize(stored);
+    jobs.stored[i] = stored;
   }
 }
 void worker(void* ctx, size_t) {
@@ -353,21 +357,19 @@ bool glyphs(const Layout& font, Lane* fields, Lane hints, uint8_t* glyph, size_t
 }
 }  // namespace
 
-bool nop_font_split(const uint8_t* data, size_t size, size_t start, size_t length,
-                    std::vector<uint8_t>* fields) {
-  if (!data || !fields || size > kLimit || !length || length > size || start > size - length)
-    return false;
-  Layout font;
-  if (!layout(data, size, start, length, font)) return false;
-  const uint8_t* glyf = data + start;
-  append(fields[0], data, start);
-  append(fields[0], glyf + length, size - start - length);
-  fields[1].reserve(font.count * 10);
-  for (unsigned j = 5; j <= 7; ++j) fields[j].reserve(length / 8);
+namespace {
+// A worker receives a complete glyph range. Instructions can span glyph
+// boundaries. If a group ends mid-PUSH, recompute as a single stream.
+bool split_range(const uint8_t* glyf, const Layout& font, size_t first,
+                 size_t last, Bytes* fields) {
+  const size_t length = font.offset(last);
+  const size_t span = length - font.offset(first);
+  fields[1].reserve((last - first) * 10);
+  for (unsigned j = 5; j <= 7; ++j) fields[j].reserve(span / 8);
   Bytes hints;
-  hints.reserve(length);
-  size_t left = 0;
-  for (size_t i = 1; i <= font.count; ++i) {
+  hints.reserve(span);
+  size_t left = font.offset(first);
+  for (size_t i = first + 1; i <= last; ++i) {
     const size_t right = font.offset(i);
     if (right == left) continue;
     if (right < left || right > length || right - left < 10) return false;
@@ -415,11 +417,83 @@ bool nop_font_split(const uint8_t* data, size_t size, size_t start, size_t lengt
     append(fields[7], p + x, y);
     append(fields[8], p + x + y, end - p - x - y);
   }
-  if (hints.size() < size / 16 || !split_hints(hints, fields)) return false;
+  return split_hints(hints, fields);
+}
+
+struct SplitGroups {
+  const uint8_t* glyf;
+  const Layout* layout;
+  size_t count;
+  std::array<std::array<Bytes, kLanes>, 6> part;
+  std::array<bool, 6> ok{};
+  std::array<size_t, 7> bounds{};
+};
+
+void split_group(void* context, size_t i) try {
+  auto& groups = *static_cast<SplitGroups*>(context);
+  const auto& layout = *groups.layout;
+  groups.ok[i] = split_range(groups.glyf, layout, groups.bounds[i],
+                             groups.bounds[i + 1], groups.part[i].data());
+} catch (...) {
+  // Leave this group invalid. Exceptions must not cross the dispatch callback.
+}
+
+bool split_all(const uint8_t* data, size_t size, size_t start, size_t length,
+               Bytes* fields, unsigned workers) {
+  if (!data || !fields || size > kLimit || !length || length > size || start > size - length)
+    return false;
+  Layout font;
+  if (!layout(data, size, start, length, font)) return false;
+  const uint8_t* glyf = data + start;
+  // Bound each group before starting any parallel work or reserving space.
+  size_t left = 0;
+  for (size_t i = 1; i <= font.count; ++i) {
+    size_t right = font.offset(i);
+    if (right < left || right > length) return false;
+    left = right;
+  }
+  append(fields[0], data, start);
+  append(fields[0], glyf + length, size - start - length);
+  bool complete = false;
+  if (workers > 1 && length >= (4u << 20) && font.count >= 256) {
+    SplitGroups groups{glyf, &font, std::min(workers, 6u), {}, {}};
+    // Divide by byte offset so empty or simple glyphs do not overload
+    // workers processing the denser part of a font.
+    size_t index = 0;
+    for (size_t i = 1; i < groups.count; ++i) {
+      while (index < font.count && font.offset(index) < left * i / groups.count) ++index;
+      groups.bounds[i] = index;
+    }
+    groups.bounds[groups.count] = font.count;
+    dispatch_apply_f(groups.count, DISPATCH_APPLY_AUTO, &groups, split_group);
+    complete = std::all_of(groups.ok.begin(), groups.ok.begin() + groups.count,
+                           [](bool ok) { return ok; });
+    if (complete) {
+      for (unsigned lane = 1; lane < kLanes; ++lane) {
+        size_t total = 0;
+        for (size_t i = 0; i < groups.count; ++i) total += groups.part[i][lane].size();
+        fields[lane].reserve(total);
+        for (size_t i = 0; i < groups.count; ++i) {
+          const auto& part = groups.part[i][lane];
+          if (!part.empty()) append(fields[lane], part.data(), part.size());
+        }
+      }
+    }
+  }
+  if (!complete && !split_range(glyf, font, 0, font.count, fields)) return false;
+  size_t hints = 0;
+  for (unsigned i = 9; i < kLanes; ++i) hints += fields[i].size();
+  if (hints < size / 16) return false;
   append(fields[8], glyf + left, length - left);
   transpose(fields[1], 10);
   transpose(fields[2], 2);
   return true;
+}
+}  // namespace
+
+bool nop_font_split(const uint8_t* data, size_t size, size_t start, size_t length,
+                    std::vector<uint8_t>* fields) {
+  return split_all(data, size, start, length, fields, 1);
 }
 
 extern "C" size_t nop_font_quick(const uint8_t* data, size_t size, uint8_t* dst,
@@ -439,7 +513,7 @@ extern "C" size_t nop_font_quick(const uint8_t* data, size_t size, uint8_t* dst,
   }
 
   EncodeJobs jobs;
-  if (!nop_font_split(data, size, start, length, jobs.raw.data())) return 0;
+  if (!split_all(data, size, start, length, jobs.raw.data(), workers)) return 0;
   // Sample across the lane: early glyphs can have very different operands
   // from the rest. Prefer XOR only for a more concentrated distribution.
   auto& values = jobs.raw[11];
@@ -466,7 +540,10 @@ extern "C" size_t nop_font_quick(const uint8_t* data, size_t size, uint8_t* dst,
     jobs.order[i] = i;
     const size_t n = jobs.raw[i].size();
     raw += n;
-    if (n) jobs.packed[i].resize(BrotliEncoderMaxCompressedSize(n));
+    if (n) {
+      jobs.stored[i] = BrotliEncoderMaxCompressedSize(n);
+      jobs.packed[i].reset(new uint8_t[jobs.stored[i]]);
+    }
   }
   if (raw != size) return 0;
   std::sort(jobs.order.begin(), jobs.order.end(), [&](unsigned i, unsigned j) {
@@ -482,12 +559,12 @@ extern "C" size_t nop_font_quick(const uint8_t* data, size_t size, uint8_t* dst,
   store32(dst + 4, length);
   size_t pos = kHeader;
   for (unsigned i = 0; i < kLanes; ++i) {
-    const size_t n = jobs.packed[i].size();
+    const size_t n = jobs.stored[i];
     if (n >= size - pos) return 0;
     const uint32_t method = n ? ((i == 11 && use_xor) ? 3u : 1u) : 0;
     store32(dst + 8 + 8 * i, jobs.raw[i].size());
     store32(dst + 12 + 8 * i, (method << 30) | n);
-    if (n) std::memcpy(dst + pos, jobs.packed[i].data(), n);
+    if (n) std::memcpy(dst + pos, jobs.packed[i].get(), n);
     pos += n;
   }
   return pos;

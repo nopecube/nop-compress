@@ -2,7 +2,7 @@
 
 [Turkish translation](docs/translations/tr/FORMAT.md)
 
-NOP 1.8 introduced methods 14–16 for large compressible files, JPEG and TrueType in Balanced and Maximum modes. With the optional native codecs, Fast can also write existing stream (14) and TrueType (16) frames. It skips JPEG repacking (15). The initial representations can be read by 1.8.0. Version requirements for later representations are listed below. `NSB1`, `NJS2`, and XOR-transformed TrueType channels require NOP 1.8.5. The `NSI2` representation with parallel resource tables requires NOP 1.8.6. `NPQ1` in method 13 and `NSB1` code 129 require NOP 1.8.7.
+NOP 1.8 introduced methods 14–16 for large compressible files, JPEG and TrueType in Balanced and Maximum modes. With the optional native codecs, Fast and Hybrid can also write existing stream (14) and TrueType (16) frames. Both skip JPEG repacking (15). Hybrid changes how the encoder selects representations. It adds no record type or decoder requirement. The initial representations can be read by 1.8.0. Version requirements for later representations are listed below. `NSB1`, `NJS2`, and XOR-transformed TrueType channels require NOP 1.8.5. The `NSI2` representation with parallel resource tables requires NOP 1.8.6. `NPQ1` in method 13 and `NSB1` code 129 require NOP 1.8.7.
 
 NOP 1.7 adds method 13, which covers an entire file. It is available in all compression modes. `--compatible` disables this method.
 

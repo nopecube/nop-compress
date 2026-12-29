@@ -62,11 +62,13 @@ Copyright © NOPECUBE LLC. The GPL-covered materials come without any warranty, 
 
 ## Compression and speed
 
-**Fast** packed 171 files into 65,922,764 bytes in 0.1057 s and extracted them in 0.1218 s. TAR + Zstandard -3 used 67,205,006 bytes and took 0.1080 s and 0.1406 s on the same Mac. **Maximum** produced the smallest archive at **53,422,428 bytes**, saving 49.23% of the original size.
+Try **Hybrid** in the current source with `python3 nop.py c Project -m hybrid -o Project.nop`. It applies a deeper search to selected compressible data and keeps faster paths for other files. Choose **Maximum** for the smallest measured totals.
 
-Fast and TAR + Zstandard -3 timings are medians of 15 runs on one Mac. The NOP build used the native macOS launcher. The public source includes the new core codecs. The current Store app and GitHub downloads have separate results below.
+For **27 real inputs**, Hybrid used 63,425,408 bytes, 0.3809 s to pack and 0.3490 s to extract. TAR + Zstandard -3 used 67,189,136 bytes, 0.4160 s to pack and 0.4114 s to extract. Maximum used 53,422,875 bytes. Every restored file matched its original SHA-256 hash.
 
-[See all three workloads and the test method](BENCHMARKS.md#macos-cli-speed-comparison) · [Download the round totals](docs/speed-rounds.csv) · [Earlier comparison with five alternatives](BENCHMARKS.md#source-build-comparison)
+The Hybrid and TAR + Zstandard -3 figures are medians of nine rounds on one Mac with the native NOP launcher. The source CLI uses a different startup path. Existing downloads have their own results below.
+
+[Hybrid benchmarks and method](BENCHMARKS.md#hybrid-mode-on-macos) · [Round totals](docs/hybrid-rounds.csv) · [Earlier speed comparison](BENCHMARKS.md#macos-cli-speed-comparison) · [Five alternatives](BENCHMARKS.md#source-build-comparison)
 
 ## NOP 1.8.7 downloads and benchmarks
 

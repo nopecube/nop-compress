@@ -125,6 +125,7 @@ def large_progressive(bytes prefix, size_t size):
 
 cdef extern from "nop_lanes.h" nogil:
     size_t nop_lanes_encode(const uint8_t*, size_t, uint8_t*) noexcept
+    size_t nop_lanes_hybrid(const uint8_t*, size_t, uint8_t*) noexcept
     size_t nop_lanes_quick(const uint8_t*, size_t, uint8_t*) noexcept
     int nop_lanes_decode(const uint8_t*, size_t, uint8_t*, size_t) noexcept
 
@@ -223,6 +224,14 @@ cdef extern from "nop_icu_planes.h" nogil:
 
 
 def encode_stream_fast(bytes data, unsigned workers):
+    return _speed_stream(data, workers, False)
+
+
+def encode_stream_hybrid(bytes data, unsigned workers):
+    return _speed_stream(data, workers, True)
+
+
+cdef object _speed_stream(bytes data, unsigned workers, bint hybrid):
     cdef size_t size = len(data), stored
     if not workers or not ((512 << 10) <= size <= (8 << 20) or
                            (16 << 20) <= size <= (64 << 20)):
@@ -232,7 +241,7 @@ def encode_stream_fast(bytes data, unsigned workers):
     cdef uint8_t* dst = <uint8_t*><char*>out
     with nogil:
         if size <= (8 << 20):
-            stored = nop_lanes_quick(src, size, dst)
+            stored = nop_lanes_hybrid(src, size, dst) if hybrid else nop_lanes_quick(src, size, dst)
         else:
             stored = nop_planes_quick(src, size, dst, workers)
     return out[:stored] if stored else None

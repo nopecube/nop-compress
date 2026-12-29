@@ -90,7 +90,7 @@ def _encode_patch(slot, base, data, mode):
         if tiny is not None:
             return tiny
     residual = _xor(base, data)
-    compressed = zlib.compress(residual, 1 if mode == "fast" else 6)
+    compressed = zlib.compress(residual, 1 if mode in ("fast", "hybrid") else 6)
     if residual.count(0) * 16 > len(data) * 15:
         # For sparse edits, store literal replacements and the gap since the last edit.
         edits = bytearray((slot, 1))
@@ -433,7 +433,7 @@ class BlockHistory:
         self.next_slot = (slot + 1) % SLOTS
 
     def _reuse(self, data, mode):
-        if mode == "fast" or not self.exact:
+        if mode in ("fast", "hybrid") or not self.exact:
             return None
         projection = encode_projection(data, self.blocks)
         if mode == "smart" and projection and len(projection) * 3 < len(data):

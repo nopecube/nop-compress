@@ -662,7 +662,7 @@ class _Writer:
         self.window = (min(12, 3 * workers) if executor and mode == "max" and not embedded
                        else workers)
         self.whole_prefetch_enabled = bool(
-            executor and workers > 1 and mode in ("fast", "balanced", "max") and
+            executor and workers > 1 and mode in ("fast", "balanced", "max", "hybrid") and
             not embedded and not compatible
         )
         self.whole_prefetch = {}
@@ -774,7 +774,17 @@ class _Writer:
             self.ordinary_members(group)
             return
         self.flush()
-        frame = _encode_solid(group, self.mode, self.executor)
+        # A dense solid group amortizes a deeper search across its members.
+        # Keep a single layout on small batches and incompressible samples.
+        effort = self.mode
+        if effort == "hybrid":
+            effort = "balanced"
+            if len(group) >= 64:
+                import zlib
+                probe = b"".join(name + data[:64] for name, data in group[::max(1, len(group) // 64)])
+                if len(zlib.compress(probe, 1)) * 2 < len(probe):
+                    effort = "max"
+        frame = _encode_solid(group, effort, self.executor)
         total = sum(len(data) for name, data in group)
         metadata = sum(10 + len(name) for name, data in group)
         # Even a one-byte reference needs a block header. Beating this
@@ -784,11 +794,11 @@ class _Writer:
         # On a large, highly compressible group a second full per-file
         # search costs more than the solid encode. Keep that comparison
         # when earlier files offer cheap exact references, or in Max.
-        dense_group = (self.mode in ("fast", "balanced") and len(group) >= 64 and
-                       len(frame) * (2 if self.mode == "fast" else 4) <= total and
+        dense_group = (self.mode in ("fast", "balanced", "hybrid") and len(group) >= 64 and
+                       len(frame) * (2 if self.mode in ("fast", "hybrid") else 4) <= total and
                        not any(data in self.history.exact for _, data in group if data))
         if len(frame) >= floor and not dense_group:
-            if self.mode == "fast" and len(frame) * 20 >= 19 * (total + floor):
+            if self.mode in ("fast", "hybrid") and len(frame) * 20 >= 19 * (total + floor):
                 # Negligible savings. Skip the trial and keep independent
                 # payloads reusable by byte-level patches after a rename.
                 self.ordinary_members(group)
@@ -1067,7 +1077,7 @@ class _Writer:
         def literal(data, _mode, *, ceiling=BLOCK):
             # Keep block references and sparse patches, but avoid re-running
             # DEFLATE over a complete media block for a small header saving.
-            if self.mode == "fast":
+            if self.mode in ("fast", "hybrid"):
                 return RAW, data
             middle = len(data) // 2
             sample = data[:2048] + data[middle:middle+2048] + data[-2048:]
@@ -1091,7 +1101,7 @@ class _Writer:
                 data = _read(source, min(BLOCK, size))
 
     def try_whole_file(self, source, size, first, path=None):
-        if self.mode not in ("fast", "balanced", "max") or self.embedded:
+        if self.mode not in ("fast", "balanced", "max", "hybrid") or self.embedded:
             return False
         state = self.whole_prefetch.pop(path, None) if path is not None else None
         if state is not None:
@@ -1160,7 +1170,7 @@ class _Writer:
                             del whole, data
                             self.release_whole_prefetch(reserved_bytes)
                             remaining = 0
-                if (remaining and not self.compatible and not self.embedded and self.mode in ("fast", "balanced")
+                if (remaining and not self.compatible and not self.embedded and self.mode in ("fast", "balanced", "hybrid")
                         and remaining >= 32768 and
                         (first.startswith((b"\x89PNG\r\n\x1a\n", b"wOF2", b"\xff\xd8\xff")) or
                          first.startswith(b"RIFF") and first[8:12] == b"WEBP")):
@@ -1239,7 +1249,7 @@ def _pack(src, dst, mode="balanced", *, workers=None, verify_output=False, embed
           stats=False, compatible=False, password=None, trash=False, recovery_copy=False, progress=None,
           skip_links=False, followed=None):
     """Compress a file, directory, or list of named roots. Stats imply verification."""
-    if mode not in ("fast", "smart", "balanced", "max"):
+    if mode not in ("fast", "smart", "balanced", "max", "hybrid"):
         raise ValueError("Unknown compression mode")
     if type(trash) is not bool or type(recovery_copy) is not bool:
         raise ValueError("Invalid post-creation options")
@@ -1255,11 +1265,11 @@ def _pack(src, dst, mode="balanced", *, workers=None, verify_output=False, embed
         # On ten-core Apple Silicon six concurrent trials improve archive times.
         apple_silicon = sys.platform == "darwin" and os.uname().machine == "arm64"
         wide = cpus >= 12 or (apple_silicon and cpus >= 10)
-        workers = min(6 if wide and not embedded else 3, cpus) if mode in ("fast", "balanced", "max") else 1
+        workers = min(6 if wide and not embedded else 3, cpus) if mode in ("fast", "balanced", "max", "hybrid") else 1
     if type(workers) is not int or not 1 <= workers <= 6:
         raise ValueError("Choose 1 to 6 workers")
-    if workers > 1 and mode not in ("fast", "balanced", "max"):
-        raise ValueError("Multiple workers require fast, balanced or max mode")
+    if workers > 1 and mode not in ("fast", "balanced", "max", "hybrid"):
+        raise ValueError("Multiple workers require fast, balanced, max or hybrid mode")
     dst = _destination(dst)
     if isinstance(src, (list, tuple)):
         src = _Selection(src, dst)
@@ -1270,7 +1280,7 @@ def _pack(src, dst, mode="balanced", *, workers=None, verify_output=False, embed
         root_kind = _kind(initial, src)
         if root_kind == b"D" and dst.resolve().is_relative_to(src.resolve()):
             raise ValueError("Choose an archive destination outside the source directory")
-        if automatic and mode in ("fast", "balanced") and root_kind == b"F" and initial.st_size <= BLOCK:
+        if automatic and mode in ("fast", "balanced", "hybrid") and root_kind == b"F" and initial.st_size <= BLOCK:
             workers = 1
     meter = _Meter(progress) if progress is not None else None
     plan = None

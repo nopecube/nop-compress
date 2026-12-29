@@ -134,15 +134,47 @@ struct Chunk {
     size_t offset, length;
     const uint8_t *bytes = nullptr;
     size_t stored = 0;
-    int quality = 6;
+    int quality = 6, quick = 1;
     std::unique_ptr<uint8_t[]> encoded;
+    size_t cost() const { return length + stored; }
 };
+
+// Batch small records and split large records into independent ranges of
+// byte pairs. Source and destination never overlap. The validated permutation
+// gives each pair exactly one writer, even across class boundaries.
+struct Span {
+    size_t start, offset, half, length;
+};
+
+template<bool Encode>
+static void transpose(const uint8_t *__restrict input, uint8_t *__restrict output, const Span &s) {
+    for (size_t j = 0; j < s.length; ++j) {
+        if constexpr (Encode) {
+            output[s.offset + j] = input[s.start + 2 * j];
+            output[s.offset + s.half + j] = input[s.start + 2 * j + 1];
+        } else {
+            output[s.start + 2 * j] = input[s.offset + j];
+            output[s.start + 2 * j + 1] = input[s.offset + s.half + j];
+        }
+    }
+}
+
+struct Lane {
+    size_t length = 0;
+    std::vector<Span> spans;
+    size_t cost() const { return length; }
+};
+
+template<class Job, class Fn>
+bool parallel(std::vector<Job> &chunks, unsigned workers, Fn run);
 
 // The first half of each group holds even bytes, the second half odd
 // bytes. Every region is even in length. No implicit alignment or padding.
 template<bool Encode>
-void arrange(const std::vector<Region> &rows, const Counts &counts,
-             const uint8_t *input, uint8_t *output, std::vector<Chunk> *chunks) {
+bool arrange(const std::vector<Region> &rows, const Counts &counts,
+             const uint8_t *input, uint8_t *output, std::vector<Chunk> *chunks, unsigned workers = 8) {
+    constexpr size_t limit = 512u << 10;  // Byte pairs per job.
+    std::vector<Lane> lanes;
     size_t begin = 0, offset = 0;
     for (size_t n : counts) {
         if (!n) continue;
@@ -163,6 +195,11 @@ void arrange(const std::vector<Region> &rows, const Counts &counts,
                         if (rows[begin].section != 1 || rows[begin+n-1].section != 1)
                             c.quality = plane ? 4 : 5;
                         else c.quality = 5;
+                        // Converter tables and small, mixed groups benefit
+                        // from longer matches. Keep short searches for text.
+                        if (rows[begin].group == 3 ||
+                            (rows[begin].group == 0 && c.length <= (2u << 20)))
+                            c.quick = 2;
                     }
                     chunks->push_back(std::move(c));
                 }
@@ -171,33 +208,36 @@ void arrange(const std::vector<Region> &rows, const Counts &counts,
         if (input) {
             for (size_t i = begin; i < begin + n; ++i) {
                 const Region &row = rows[i];
-                for (size_t j = 0; j < row.length / 2; ++j) {
-                    if constexpr (Encode) {
-                        output[pos + j] = input[row.start + 2 * j];
-                        output[pos + half + j] = input[row.start + 2 * j + 1];
-                    } else {
-                        output[row.start + 2 * j] = input[pos + j];
-                        output[row.start + 2 * j + 1] = input[pos + half + j];
-                    }
+                for (size_t j = 0; j < row.length / 2;) {
+                    if (lanes.empty() || lanes.back().length == limit) lanes.emplace_back();
+                    Lane &lane = lanes.back();
+                    size_t take = std::min(row.length / 2 - j, limit - lane.length);
+                    lane.spans.push_back({row.start + 2 * j, pos, half, take});
+                    lane.length += take;
+                    j += take;
+                    pos += take;
                 }
-                pos += row.length / 2;
             }
         }
         offset += length;
         begin += n;
     }
+    return lanes.empty() || parallel(lanes, workers, [&](const Lane &lane) {
+        for (const auto &s : lane.spans) transpose<Encode>(input, output, s);
+        return true;
+    });
 }
 
-template<class Fn>
-bool parallel(std::vector<Chunk> &chunks, unsigned workers, Fn run) {
+template<class Job, class Fn>
+bool parallel(std::vector<Job> &chunks, unsigned workers, Fn run) {
     std::atomic<size_t> next{0};
     std::atomic<bool> ok{true};
     // Schedule large chunks first. On decode, include the compressed length
     // so the harder plane of an equal-sized pair does not start last.
-    std::vector<Chunk *> order;
-    for (Chunk &c : chunks) order.push_back(&c);
-    std::stable_sort(order.begin(), order.end(), [](const Chunk *a, const Chunk *b) {
-        return a->length + a->stored > b->length + b->stored;
+    std::vector<Job *> order;
+    for (Job &c : chunks) order.push_back(&c);
+    std::stable_sort(order.begin(), order.end(), [](const Job *a, const Job *b) {
+        return a->cost() > b->cost();
     });
     auto work = [&]() {
         try {
@@ -246,12 +286,12 @@ static size_t encode_planes(const uint8_t *src, size_t size, uint8_t *dst, unsig
         if (!classify(src, size, rows, counts)) return 0;
         std::vector<Chunk> chunks;
         std::unique_ptr<uint8_t[]> planes(new uint8_t[size]);
-        arrange<true>(rows, counts, src, planes.get(), &chunks);
+        if (!arrange<true>(rows, counts, src, planes.get(), &chunks, workers)) return 0;
         if (!parallel(chunks, workers, [&](Chunk &c) {
             c.encoded.reset(new uint8_t[c.length]);
             size_t stored = c.length;
             c.bytes = planes.get() + c.offset;
-            if (BrotliEncoderCompress(fast ? (c.quality == 4 ? 0 : 1) : c.quality, 22, BROTLI_MODE_GENERIC, c.length,
+            if (BrotliEncoderCompress(fast ? c.quick : c.quality, 22, BROTLI_MODE_GENERIC, c.length,
                                       c.bytes, &stored, c.encoded.get()) && stored < c.length) {
                 c.stored = stored;
                 c.bytes = c.encoded.get();
@@ -324,7 +364,6 @@ extern "C" int nop_planes_decode(const uint8_t *src, size_t stored, uint8_t *dst
         if (pos != stored) return 0;
         std::unique_ptr<uint8_t[]> planes(new uint8_t[size]);
         if (!parallel(chunks, 8, [&](const Chunk &c) { return expand(c, planes.get()); })) return 0;
-        arrange<false>(rows, counts, planes.get(), dst, nullptr);
-        return 1;
+        return arrange<false>(rows, counts, planes.get(), dst, nullptr);
     } catch (...) { return 0; }
 }

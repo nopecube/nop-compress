@@ -72,6 +72,22 @@ class ResourcePlanes(unittest.TestCase):
         invalid = self.raw[:40] + bytes(4) + self.raw[44:]
         self.assertIsNone(fast(invalid, 4))
 
+    @unittest.skipUnless(hasattr(nop_repack._native, "encode_stream_fast"),
+                         "fast native resource codec not built")
+    def test_record_splits_and_partial_last_lane_are_deterministic(self):
+        # Place nonzero bytes across worker boundaries, including the last
+        # partial job. Both physical order and plane order differ here.
+        data = bytearray(self.raw)
+        data.extend(bytes(range(48)))
+        for i in range(1 << 20, len(self.raw), 1 << 20):
+            data[i-16:i+16] = bytes(range(32))
+        raw = bytes(data)
+        fast = nop_repack._native.encode_stream_fast
+        wire = fast(raw, 1)
+        self.assertEqual(wire[:4], b"NSI2")
+        self.assertEqual(fast(raw, 8), wire)
+        self.assertEqual(codec.decode(wire, len(raw)), raw)
+
     def test_reject_bad_permutation_truncation_and_trailing_data(self):
         wire = self.wire
         def replace(pos, value):

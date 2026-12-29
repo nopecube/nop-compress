@@ -23,13 +23,15 @@ def _fast_font(data, mode, workers):
 
 def _fast_stream(data, mode, workers):
     from nop_repack import _native
+    if mode == "hybrid" and hasattr(_native, "encode_stream_hybrid"):
+        return _native.encode_stream_hybrid(data, workers)
     return _native.encode_stream_fast(data, workers)
 
 
 def encoder(first, size, mode="balanced"):
     if size < 65536 or size > LIMIT:
         return None
-    if mode == "fast":
+    if mode in ("fast", "hybrid"):
         # Only try the low-effort transforms supported by the loaded module.
         # Ordinary blocks remain the fallback, including for JPEG data.
         if first.startswith(b"\0\1\0\0") and 256 << 10 <= size <= 32 << 20:

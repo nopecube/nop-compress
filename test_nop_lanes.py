@@ -131,6 +131,12 @@ class NativeLanes(unittest.TestCase):
             offset += len(pieces[-1])
         raw = bytes(table).ljust(8192, b"\xbc") + b"".join(pieces)
         frame = self.roundtrip(raw, 129)
+        if hasattr(nop_repack._native, "encode_stream_hybrid"):
+            hybrid = nop_repack._native.encode_stream_hybrid(raw, 3)
+            self.assertEqual(hybrid[:5], b"NSB1\x81")
+            self.assertEqual(codec.decode(hybrid, len(raw)), raw)
+            self.assertIsNone(nop_repack._native.encode_stream_hybrid(raw, 0))
+            self.assertIsNone(nop_repack._native.encode_stream_hybrid(raw[:512], 3))
         if hasattr(nop_repack._native, "encode_stream_fast"):
             fast = nop_repack._native.encode_stream_fast(raw, 3)
             self.assertEqual(fast[:5], b"NSB1\x81")

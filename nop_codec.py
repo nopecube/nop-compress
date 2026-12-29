@@ -770,6 +770,15 @@ def _possible_bzip(data, ceiling):
 def encode_block(data: bytes, mode: str = "balanced", *, executor=None,
                  parallel_bzip=False, ceiling=MAX_BLOCK, compatible=False, _trials=None) -> tuple[int, bytes]:
     """Return the smallest payload among the candidates tried for this block."""
+    if mode == "hybrid":
+        # Keep the speed path for noise. Only an independently compressible
+        # sample justifies a deeper search on a bounded ordinary block.
+        mode = "fast"
+        if not compatible and 4096 <= len(data) <= MAX_BLOCK:
+            middle = len(data) // 2
+            sample = data[:1024] + data[middle:middle+1024] + data[-1024:]
+            if len(zlib.compress(sample, 1)) * 2 < len(sample):
+                mode = "max" if len(data) <= 65536 else "balanced"
     if len(data) > MAX_BLOCK or mode not in ("fast", "smart", "balanced", "max"):
         raise ValueError("invalid block size or compression mode")
     if mode != "max":

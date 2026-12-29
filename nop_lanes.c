@@ -71,7 +71,7 @@ static int lane_inflate(const uint8_t *src, size_t size, uint8_t *data, size_t u
 
 #include "nop_slices.h"
 
-static size_t encode_lanes(const uint8_t *src, size_t size, uint8_t *dst, int fast) {
+static size_t encode_lanes(const uint8_t *src, size_t size, uint8_t *dst, int effort) {
     if (!src || !dst || size < (512u << 10) || size > MAX_BYTES) return 0;
     unsigned width = 0;
     size_t used = size;
@@ -80,7 +80,7 @@ static size_t encode_lanes(const uint8_t *src, size_t size, uint8_t *dst, int fa
     int universal = !memcmp(src, "\xca\xfe\xba\xbe", 4) &&
                     !src[4] && !src[5] && !src[6] && src[7] >= 2 && src[7] <= 32;
     if (universal) {
-        size_t bytes = slice_streams(src, size - HEADER - 1, dst+HEADER, size, 0, fast ? 1 : 6);
+        size_t bytes = slice_streams(src, size - HEADER - 1, dst+HEADER, size, 0, effort == 2 ? 4 : effort ? 1 : 6);
         if (bytes) {
             memcpy(dst, "NSB1", 4);
             dst[4] = SLICES;
@@ -105,7 +105,7 @@ static size_t encode_lanes(const uint8_t *src, size_t size, uint8_t *dst, int fa
         }
     }
     size_t stored = size - HEADER - 1;
-    int quality = fast ? 2 : (width == 1 || width == LINES) ? 6 : 4;
+    int quality = effort ? 2 : (width == 1 || width == LINES) ? 6 : 4;
     int ok = BrotliEncoderCompress(quality, 22, BROTLI_MODE_GENERIC, used,
                                    work ? work : src, &stored, dst + HEADER);
     free(work);
@@ -122,6 +122,12 @@ size_t nop_lanes_encode(const uint8_t *src, size_t size, uint8_t *dst) {
 
 size_t nop_lanes_quick(const uint8_t *src, size_t size, uint8_t *dst) {
     return encode_lanes(src, size, dst, 1);
+}
+
+/* A longer search on interleaved executable slices recovers shared code
+   across subtypes. Keep the short search on independent record lanes. */
+size_t nop_lanes_hybrid(const uint8_t *src, size_t size, uint8_t *dst) {
+    return encode_lanes(src, size, dst, 2);
 }
 
 int nop_lanes_decode(const uint8_t *src, size_t size, uint8_t *dst, size_t expected) {

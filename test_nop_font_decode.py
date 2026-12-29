@@ -47,6 +47,36 @@ class FontCodecDispatch(unittest.TestCase):
 @unittest.skipUnless(sys.platform == "darwin" and hasattr(nop_repack._native, "split_font"),
                      "native font splitter requires the macOS codec")
 class NativeFontSplit(unittest.TestCase):
+    def test_quick_parallel_glyph_splits_preserve_cross_boundary_pushes(self):
+        # Equal-sized glyphs put an exact boundary halfway through the table.
+        # The format stores one continuous instruction stream across glyphs.
+        count, n = 256, 16384
+        head = bytearray(54)
+        head[50:52] = b"\x00\x01"
+        glyph = struct.pack(">hhhhhHH", 1, 0, 0, 0, 0, 1, n) + b"\x01" * n + b"\x39\x01"
+        tables = [(b"head", head), (b"glyf", glyph * count),
+                  (b"maxp", struct.pack(">IH", 0x00010000, count)),
+                  (b"loca", b"".join(struct.pack(">I", i * len(glyph))
+                                     for i in range(count + 1)))]
+        directory = bytearray(struct.pack(">IHHHH", 0x00010000, 4, 64, 2, 0))
+        body = bytearray()
+        for tag, data in tables:
+            directory.extend(struct.pack(">4sIII", tag, 0, 76 + len(body), len(data)))
+            body.extend(data)
+        source = directory + body
+        g, gs, _ = nop_font._layout(source)
+        fast = nop_repack._native.encode_font_fast
+        for cross_boundary in (False, True):
+            if cross_boundary:
+                source[g + gs // 2 - 3] = 0xb0  # PUSHB[1] takes the next glyph's first byte.
+            raw = bytes(source)
+            frame = fast(raw, 2)
+            self.assertIsNotNone(frame)
+            self.assertEqual(frame, fast(raw, 1))
+            self.assertEqual(nop_font.decode(frame, len(raw)), raw)
+        source[g + gs - 3] = 0xb0  # The last glyph has no successor.
+        self.assertIsNone(fast(bytes(source), 2))
+
     def test_quick_frame_reads_with_both_existing_readers(self):
         # Extra data beyond the tables also exercises the parallel threshold.
         raw = hinted_font() + bytes(800000)

@@ -270,6 +270,8 @@ class _Parser(argparse.ArgumentParser):
 
 def _external(args, fmt):
     import nop_formats as formats
+    if getattr(args, "mode", None) == "hybrid":
+        raise ValueError("Hybrid mode requires the NOP format")
     if any(getattr(args, k, None) for k in ("embedded", "encrypt", "compatible", "workers",
             "trash_source", "recovery_copy", "password_stdin", "indexed", "index", "expect_sha256", "skip_links", "follow_links")):
         raise ValueError("This option requires the NOP format")
@@ -350,7 +352,7 @@ def _main(argv):
     create.add_argument("--verify", action="store_true", help=text("verify"))
     create.add_argument("--embedded", action="store_true",
                         help=text("embedded") + " (NOP 1.3+)")
-    create.add_argument("-m", "--mode", choices=["fast", "smart", "balanced", "max"],
+    create.add_argument("-m", "--mode", choices=["fast", "smart", "balanced", "max", "hybrid"],
                         default="balanced", help=text("mode"))
     format_options = create.add_mutually_exclusive_group()
     format_options.add_argument("--compatible", action="store_true", help=text("compatible"))

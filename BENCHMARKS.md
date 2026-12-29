@@ -1,6 +1,54 @@
 # NOP Compress benchmarks
 
-[macOS CLI speed comparison](#macos-cli-speed-comparison) · [Source build comparison](#source-build-comparison) · [Source measurements (CSV)](docs/source-results.csv)
+[Hybrid on macOS](#hybrid-mode-on-macos) · [macOS CLI speed comparison](#macos-cli-speed-comparison) · [Source build comparison](#source-build-comparison) · [Source measurements (CSV)](docs/source-results.csv)
+
+## Hybrid mode on macOS
+
+On December 29, 2026, NOPECUBE LLC compared three modes in the same local NOP build with TAR + Zstandard -3. **Hybrid** samples ordinary blocks and groups of small files, tries a deeper search where it can help and keeps fast paths for media, fonts and streams. **Maximum** still produced the smallest totals. Hybrid matched Maximum on the 40,000 small CSV files at 9,529 bytes. Its 171-file folder archive used 10,004,581 more bytes than Maximum.
+
+[All 768 trials](docs/hybrid-trials.csv) · [Totals for each round](docs/hybrid-rounds.csv)
+
+### 27 real inputs
+
+We packed the 171 files as 27 separate inputs totaling 105,234,120 bytes. Hybrid finished packing first in 8/9 rounds and extracting first in 9/9 rounds against TAR + Zstandard -3. Looking at individual inputs, Hybrid produced fewer bytes on 17/27, packed faster on 21/27 and extracted faster on 23/27 by median time or size.
+
+| Configuration | Rounds | Bytes | Pack (s) | Extract (s) | Test (s) |
+|---|---:|---:|---:|---:|---:|
+| NOP Hybrid | 9 | 63,425,408 | 0.3809 | 0.3490 | 1.4196 |
+| NOP Fast | 3 | 64,928,517 | **0.3728** | **0.3477** | 1.4259 |
+| NOP Maximum | 3 | **53,422,875** | 6.1101 | 1.5261 | 2.4286 |
+| TAR + Zstandard -3 | 9 | 67,189,136 | 0.4160 | 0.4114 | **0.6054** |
+
+Six JPEG images, an ICU data file and a TrueType font accounted for 9,098,402 of the 10,002,533 extra bytes compared with Maximum. Hybrid skips the slower JPEG repacking step and limits the search on the other two files.
+
+### 171 files in one folder
+
+The same input bytes went into a single archive with 28 directories. Hybrid finished packing first in 36/51 rounds and extracting first in 49/51 rounds against TAR + Zstandard -3. The first 15 rounds gave a packing median of 0.1165 s for Hybrid and 0.1096 s for TAR + Zstandard -3. Hybrid was faster in six of those rounds. Small time differences on this workload are sensitive to storage activity.
+
+| Configuration | Rounds | Bytes | Pack (s) | Extract (s) | Test (s) |
+|---|---:|---:|---:|---:|---:|
+| NOP Hybrid | 51 | 63,427,009 | 0.1058 | 0.1238 | **0.1334** |
+| NOP Fast | 3 | 64,930,118 | **0.1009** | **0.1231** | 0.1357 |
+| NOP Maximum | 3 | **53,422,428** | 2.6072 | 0.8721 | 0.7696 |
+| TAR + Zstandard -3 | 51 | 67,205,035 | 0.1094 | 0.1439 | 0.1362 |
+
+### 28 inputs including the generated CSV directory
+
+The complete set contained 40,171 files and 105,699,720 bytes. Hybrid finished packing first in 3/3 rounds and extracting first in 3/3 rounds against TAR + Zstandard -3.
+
+| Configuration | Rounds | Bytes | Pack (s) | Extract (s) | Test (s) |
+|---|---:|---:|---:|---:|---:|
+| NOP Hybrid | 3 | 63,434,937 | 1.1555 | 1.9820 | 1.5684 |
+| NOP Fast | 3 | 64,952,957 | **1.0805** | **1.8560** | 1.5489 |
+| NOP Maximum | 3 | **53,432,404** | 7.1580 | 3.2502 | 2.5889 |
+| TAR + Zstandard -3 | 3 | 67,436,369 | 1.9743 | 3.6866 | **0.8068** |
+
+### Measurement and verification
+
+- We used a 10-core Apple M4 with 16 GiB of memory and macOS 27.2, the native macOS launcher, embedded CPython 3.12 and optional native codecs. The public CLI includes Hybrid. The timed desktop launcher has additional optimizations. Source-only runs may differ in speed and size. Store and GitHub downloads are unchanged.
+- The command was `nop c INPUT -o ARCHIVE -m hybrid --no-progress`, with `fast` and `max` for the other NOP modes. The reference streamed USTAR through `zstd -3 -T0`. Timings include command startup through exit. Test time measures archive verification separately.
+- Three rounds rotated all four configurations. The 27-input totals exclude the generated directory, case 21. For Hybrid and TAR + Zstandard -3, we added six paired real-input runs and 12 paired folder runs. Because folder times varied widely, we added 36 more paired folder rounds with the same binaries and alternating order. All 51 folder rounds contribute to the medians. Each column shows the median of round totals. Raw times are in nanoseconds. The CSV labels use `candidate-hybrid`, `candidate-fast`, `candidate-max` and `tar-zstd3`.
+- After every extraction, we compared the directory set, relative paths, sizes and file SHA-256 hashes. All **502,572 file comparisons** matched. The 27-input subset of the original three rounds counts only once. We also rechecked the source manifests, CLI binaries and hashes of all 768 archives.
 
 ## macOS CLI speed comparison
 
