@@ -153,6 +153,23 @@ class ParallelDCT(unittest.TestCase):
                    struct.pack("<III", rows * 512, span, len(packet)) * 6 + header + packet * 6)
         self.assertEqual(nop_repack.decode(encoded, len(expected)), expected)
 
+        # NJD4 shares its models. A singleton with symbol zero occupies
+        # all 1024 slots and needs no refill words, even in the final lane.
+        states = struct.pack("<4Q", *([1 << 24] * 4))
+        prefix = (b"NJD4" + struct.pack("<II", len(header), 0) +
+                  struct.pack("<III", rows * 512, span, len(states)) * 6 + header)
+
+        def shared(models):
+            tables = b"".join(b"\x01\x1f\xff" if c in models else b"\0"
+                              for c in range(648))
+            return prefix + tables + states * 6
+
+        active = {0, 18, 36, 48}
+        self.assertEqual(nop_repack.decode(shared(active), len(expected)), expected)
+        for missing in active:
+            with self.subTest(missing=missing), self.assertRaises(ValueError):
+                nop_repack.decode(shared(active - {missing}), len(expected))
+
     def test_count_fields_and_restart_alignment(self):
         raw = restart_image()
         frame = nop_repack._native.encode_dct(raw, len(raw), 6)

@@ -10,6 +10,7 @@
 #include <atomic>
 #include <cstring>
 #include <memory>
+#include <new>
 #include <string_view>
 #include <thread>
 #if defined(__APPLE__)
@@ -203,9 +204,13 @@ bool classify(const uint8_t *src, size_t size, std::vector<Region> &rows, Counts
                 row.page = dominant_page(src + row.start, row.length);
         }
     }
-    std::stable_sort(rows.begin() + 1, rows.end(), [fast](const Region &a, const Region &b) {
+    std::stable_sort(rows.begin() + 1, rows.end(), [fast, hybrid](const Region &a, const Region &b) {
         if (a.group != b.group) return a.group < b.group;
         if (a.section != b.section) return a.section < b.section;
+        // Separate long string pools from short locale resources. The
+        // latter share more keys when nearby in the history window.
+        if (hybrid && a.group == 1 && a.section == 1 &&
+            (a.length >= (64u << 10)) != (b.length >= (64u << 10))) return a.length > b.length;
         if (a.type != b.type) return a.type < b.type;
         if (a.page != b.page) return a.page < b.page;
         if (a.directory.data() != b.directory.data() || a.directory.size() != b.directory.size()) {
@@ -312,6 +317,44 @@ static void by_page(const uint8_t *__restrict input, uint8_t *__restrict output,
     const size_t offset = first.offset;
     const size_t high = offset + first.half;
     if constexpr (Encode) {
+        // Count four contiguous quarters independently. Each lane holds
+        // a multiple of eight pairs, so even a short final lane divides
+        // evenly. One temporary byte per pair, at most 512 KiB per worker.
+        if (lane.length >= (32u << 10)) {
+            std::unique_ptr<uint8_t[]> scratch(new (std::nothrow) uint8_t[lane.length]);
+            if (scratch) {
+                constexpr size_t streams = 4;
+                const size_t step = lane.length / streams;
+                uint8_t *const __restrict lows = scratch.get();
+                for (const Span &s : lane.spans) {
+                    const size_t i = s.offset - offset;
+                    for (size_t j = 0; j < s.length; ++j) {
+                        lows[i + j] = input[s.start + 2 * j];
+                        output[high + i + j] = input[s.start + 2 * j + 1];
+                    }
+                }
+                const uint8_t *keys = output + high;
+                uint32_t bins[streams][256]{};
+                for (size_t j = 0; j < step; ++j)
+                    for (size_t i = 0; i < streams; ++i) ++bins[i][keys[step * i + j]];
+                // Prefix in page order, then quarter order. Each cursor
+                // now addresses its disjoint range in the stable bucket.
+                uint32_t pos = static_cast<uint32_t>(offset);
+                for (size_t page = 0; page < 256; ++page)
+                    for (auto &bin : bins) {
+                        uint32_t count = bin[page];
+                        bin[page] = pos;
+                        pos += count;
+                    }
+                for (size_t j = 0; j < step; ++j)
+                    for (size_t i = 0; i < streams; ++i) {
+                        const size_t idx = j + step * i;
+                        output[bins[i][keys[idx]]++] = lows[idx];
+                    }
+                return;
+            }
+        }
+        // Short lanes and allocation failures use the direct permutation.
         for (const auto &s : lane.spans)
             for (size_t j = 0; j < s.length; ++j)
                 output[s.offset + s.half + j] = input[s.start + 2 * j + 1];
@@ -636,11 +679,11 @@ bool pipeline(std::vector<Chunk> &chunks, const std::vector<Lane> &lanes,
         if (!depends) return false;
         jobs.push_back({&lane, planes, dst, depends});
     }
-    // Give dense streams and moderately repetitive planes a head
-    // start. An uncompressed copy can wait until the last jobs.
+    // Start longer mixed streams early. Copy-only chunks can wait until
+    // the last jobs. Short dense streams can fill spare worker slots.
     for (auto &c : chunks) {
-        if (c.stored * 2 > c.length) c.priority = 4 * c.length;
-        else if (c.stored * 4 < c.length && c.stored * 8 > c.length) c.priority = c.length;
+        if (c.stored * 4 >= c.length) c.priority = 4 * c.length;
+        else if (c.stored * 8 > c.length) c.priority = c.length;
     }
     std::atomic<uint32_t> done{0};
     auto queue = dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0);

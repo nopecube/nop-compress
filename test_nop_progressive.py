@@ -1,5 +1,7 @@
 # SPDX-License-Identifier: GPL-3.0-only
 """Exact preservation and validation of independent progressive AC scans."""
+import ctypes
+import os
 import random
 import struct
 from functools import lru_cache
@@ -52,6 +54,35 @@ class Progressive(unittest.TestCase):
         self.assertEqual(encode(raw, "hybrid", 1), frame)
         self.assertIsNone(nop_repack._native.encode_dct(raw, len(frame) - 1))
         self.assertIsNone(nop_whole.encoder(raw[:4096], len(raw), "fast"))
+
+    @unittest.skipUnless(os.name == "posix", "native launcher uses POSIX allocation")
+    def test_native_record_matches_codec_and_honors_full_limit(self):
+        from test_jpeg187 import mixed_coefficients_jpeg
+        lib = ctypes.CDLL(nop_repack._native.__file__)
+        record = lib.nr_encode_dct_record
+        ptr, size = ctypes.c_void_p, ctypes.c_size_t
+        record.argtypes = [ctypes.c_char_p, size, size, ctypes.c_uint,
+                           ctypes.POINTER(ptr), ctypes.POINTER(size)]
+        record.restype = ctypes.c_int
+        lib.nr_free.argtypes = [ptr]
+        lib.nr_free.restype = None
+        for raw in (mixed_coefficients_jpeg(), progressive_fixture()):
+            payload = nop_repack._native.encode_dct(raw, len(raw), 6)
+            expected = struct.pack("<BI", nop_whole.JPEG, len(payload)) + payload
+            for cap in (0, 5, len(expected) - 1, len(expected)):
+                result, n = ptr(), size(1)
+                try:
+                    ok = record(raw, len(raw), cap, 6,
+                                ctypes.byref(result), ctypes.byref(n))
+                    self.assertEqual(ok, int(cap == len(expected)))
+                    if ok:
+                        self.assertEqual(n.value, len(expected))
+                        self.assertEqual(ctypes.string_at(result, n.value), expected)
+                    else:
+                        self.assertFalse(result.value)
+                        self.assertEqual(n.value, 0)
+                finally:
+                    lib.nr_free(result)
 
     def test_inconsistent_lengths_and_tables(self):
         raw = progressive_fixture()

@@ -364,6 +364,51 @@ class ResourcePlanes(unittest.TestCase):
         self.assertEqual(frame, hybrid(raw, 8))
         self.assertEqual(codec.decode(frame, len(raw)), raw)
 
+    @unittest.skipUnless(hasattr(nop_repack._native, "encode_stream_hybrid"),
+                         "hybrid native resource codec not built")
+    def test_hybrid_quarter_cursors_preserve_stable_page_order(self):
+        # The first quarter ends inside a span. Equal pages must retain
+        # the same low-byte order across both span and quarter boundaries.
+        raw = bytearray(16 << 20)
+        raw[:16] = self.raw[:16]
+        starts = [1024]
+        for length in (65520, 65536, 65552):
+            starts.append(starts[-1] + length)
+        struct.pack_into("<I", raw, 32, len(starts))
+        for i, start in enumerate(starts):
+            key = 128 + 16 * i
+            raw[key:key + 7] = b"group/%d" % i
+            struct.pack_into("<II", raw, 36 + 8 * i, key - 32, start - 32)
+            raw[start+2:start+4] = b"\xda\x27"
+            raw[start+12:start+16] = b"ResB" if i < 3 else b"cnvt"
+            if i < 3:
+                count = (starts[i+1] - start - 16) // 2
+                raw[start+16:starts[i+1]:2] = bytes((j + i) % 251 for j in range(count))
+                raw[start+17:starts[i+1]:2] = bytes(j % 11 if j % 3 else 0 for j in range(count))
+        raw = bytes(raw)
+        native = nop_repack._native
+        wire = native.encode_stream_hybrid(raw, 10)
+        words = struct.unpack_from("<5I", wire, 12)
+        order = (1, 2, 0)
+        self.assertEqual(words[1:4], tuple((2 << 28) | starts[i] for i in order))
+        joined = b"".join(raw[starts[i]:starts[i+1]] for i in order)
+        buckets = [bytearray() for _ in range(256)]
+        for lo, hi in zip(joined[::2], joined[1::2]):
+            buckets[hi].append(lo)
+        pos = 12 + 4 * len(words)
+        for _ in range(2):
+            stored, = struct.unpack_from("<I", wire, pos)
+            pos += 4 + (stored or starts[0] // 2)
+        stored, = struct.unpack_from("<I", wire, pos)
+        size = len(joined) // 2
+        low = wire[pos+4:pos+4+(stored or size)]
+        if stored:
+            low = native.decode_lane(low, size)
+        self.assertEqual(low, b"".join(buckets))
+        self.assertEqual(wire, native.encode_stream_hybrid(raw, 1))
+        self.assertEqual(hashlib.sha256(codec.decode(wire, len(raw))).digest(),
+                         hashlib.sha256(raw).digest())
+
     @unittest.skipUnless(hasattr(nop_repack._native, "encode_stream_fast"),
                          "fast native resource codec not built")
     def test_record_splits_and_partial_last_lane_are_deterministic(self):

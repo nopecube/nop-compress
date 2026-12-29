@@ -91,7 +91,7 @@ struct Event {
 };
 static_assert(sizeof(Event) == 4, "event storage budget");
 struct Entry {
-  uint32_t packed; // Symbol, frequency minus one and slot within the range.
+  uint32_t packed; // Symbol, frequency field and slot within the range.
 };
 struct Emit {
   uint8_t *p, *end;
@@ -394,11 +394,12 @@ template <bool Shared> struct Writer {
   std::unique_ptr<Ranges[]> ranges;
   std::unique_ptr<Event[]> tokens;
   size_t length = 0, capacity;
-  explicit Writer(size_t n) : tokens(new Event[2 * n]), capacity(2 * n) {}
+  explicit Writer(size_t n)
+      : tokens(new Event[2 * n + (Shared ? 65 : 0)]), capacity(2 * n) {}
 
   int get(Bits &b, const Huffman &h, unsigned ctx) {
     int s = b.symbol(h);
-    if (s < 0 || length == capacity)
+    if (s < 0)
       return -1;
     unsigned mask = (1u << (s & 15)) - 1;
     tokens[length++] =
@@ -406,8 +407,13 @@ template <bool Shared> struct Writer {
     return s;
   }
   bool block(Bits &b, const Scan &scan, unsigned c, unsigned &prev) {
+    // At most two prefix tokens and 63 AC codes including any EOB.
+    // Reserve room for the whole block, then check the original budget.
+    static_assert(Shared, "block encoding requires event headroom");
+    if (length >= capacity)
+      return false;
     int d = get(b, scan.tables[0][scan.dc[c]], 0);
-    if (d < 0 || d > 11 || length == capacity)
+    if (d < 0 || d > 11)
       return false;
     size_t index = length++;
     const auto &h = scan.tables[1][scan.ac[c]];
@@ -423,6 +429,8 @@ template <bool Shared> struct Writer {
       if (j >= 64)
         return false;
     }
+    if (length > capacity)
+      return false;
     unsigned context = Shared ? predictor.next4(scan, c, prev)
                               : predictor.next(scan, c, prev);
     prev = unsigned(length - index - 1);
@@ -466,20 +474,28 @@ template <bool Shared> struct Writer {
         continue;
       // Rounding a cumulative distribution can starve common symbols
       // after a run of rare ones. Round individually, then absorb the
-      // residual in the largest bin. If it would vanish, rescale first.
+      // residual in the largest bin. Rescale before taking more than
+      // about 3% of its slots to avoid penalizing frequent symbols.
       unsigned scale = kTotal;
       for (;;) {
-        unsigned mass = 0, largest = symbols[0];
+        unsigned mass = 0, largest = symbols[0], saved = 0;
         for (unsigned i = 0; i < active; ++i) {
           unsigned s = symbols[i];
           uint64_t scaled = uint64_t(counts[ctx][s]) * scale + (total >> 1);
           unsigned f = std::max(1u, unsigned(scaled / total));
+          // The long frequency field costs eight additional bits. For
+          // sparse models, keep near-threshold masses in the short form.
+          // Limit the total shift to six of the 1024 slots per model.
+          if (total <= 8192 && f > 28 && f <= 31 && saved + f - 28 <= 6) {
+            saved += f - 28;
+            f = 28;
+          }
           ranges[ctx][s].freq = uint16_t(f);
           mass += f;
           if (f > ranges[ctx][largest].freq)
             largest = s;
         }
-        if (mass < kTotal + ranges[ctx][largest].freq) {
+        if (mass < kTotal + std::max(1u, ranges[ctx][largest].freq / 32u)) {
           auto &peak = ranges[ctx][largest].freq;
           peak = uint16_t(peak + kTotal - mass);
           break;
@@ -528,12 +544,14 @@ template <bool Shared> struct Writer {
       const Event &e = tokens[--length];
       auto r = shared->ranges[e.context][e.symbol];
       uint64_t x = states[lane];
-      if (x >= (uint64_t(r.freq) << (kShift - r.width))) {
-        if (!cursor)
-          return false;
-        buf[--cursor] = uint32_t(x);
-        x >>= 32;
-      }
+      // A speculative store to the next free slot avoids one unpredictable
+      // branch per event. Only a spill commits it to the encoded stream.
+      if (!cursor)
+        return false;
+      bool spill = x >= (uint64_t(r.freq) << (kShift - r.width));
+      buf[cursor - 1] = uint32_t(x);
+      cursor -= spill;
+      x = spill ? x >> 32 : x;
       x = (x << r.width) | e.amplitude;
       uint64_t q = x / r.freq;
       states[lane] = (q << kScale) + x - q * r.freq + r.start;
@@ -552,8 +570,13 @@ template <bool Shared> struct Writer {
       push_word(out, uint32_t(x));
       push_word(out, uint32_t(x >> 32));
     }
+#if defined(_WIN32) || (defined(__BYTE_ORDER__) && __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__)
+    auto *source = reinterpret_cast<const uint8_t *>(buf.get() + cursor);
+    out.insert(out.end(), source, source + 4 * (budget / 4 - cursor));
+#else
     for (; cursor < budget / 4; ++cursor)
       push_word(out, buf[cursor]);
+#endif
     return true;
   }
 };
@@ -570,7 +593,6 @@ template <bool Predicted, bool Shared = false> struct CountedReader {
   Predictor predictor;
   std::unique_ptr<Entry[]> storage;
   const Entry *entries = nullptr;
-  bool active[kModels]{};
   uint64_t states[Predicted ? 4 : 2]{};
   unsigned which = 0;
   const uint8_t *p, *end;
@@ -583,8 +605,12 @@ template <bool Predicted, bool Shared = false> struct CountedReader {
       if (p == end)
         return false;
       unsigned count = *p++;
-      if (!count)
+      // A zero entry marks an inactive model. Valid slots store the
+      // frequency directly (1..2048), including full-mass symbol zero.
+      if (!count) {
+        std::fill_n(storage.get() + ctx * kTotal, kTotal, Entry{0});
         continue;
+      }
       unsigned total = 0, next = 0;
       for (unsigned i = 0; i < count; ++i) {
         if (p == end)
@@ -624,12 +650,11 @@ template <bool Predicted, bool Shared = false> struct CountedReader {
         next = s + 1;
         auto *base = storage.get() + ctx * kTotal + total;
         for (unsigned j = 0; j < f; ++j)
-          base[j] = Entry{(j << 20) | ((f - 1) << 8) | s};
+          base[j] = Entry{(j << 20) | (f << 8) | s};
         total += f;
       }
       if (total != kTotal)
         return false;
-      active[ctx] = true;
     }
     return true;
   }
@@ -638,7 +663,6 @@ template <bool Predicted, bool Shared = false> struct CountedReader {
       if (!shared || !shared->entries)
         return false;
       entries = shared->entries;
-      std::copy_n(shared->active, kModels, active);
       p = src;
       end = src + n;
     } else if (!tables(src, n))
@@ -654,12 +678,10 @@ template <bool Predicted, bool Shared = false> struct CountedReader {
     return true;
   }
   template <bool Count> int read(unsigned ctx, unsigned &amp) {
-    if (!active[ctx])
-      return -1;
     uint64_t &x = states[which];
     which = (which + 1) & (Predicted ? 3u : 1u);
     unsigned v = entries[ctx * kTotal + (x & (kTotal - 1))].packed;
-    x = (x >> kScale) * (1 + ((v >> 8) & (kTotal - 1))) + (v >> 20);
+    x = (x >> kScale) * ((v >> 8) & 4095) + (v >> 20);
     if constexpr (!Count) {
       unsigned w = v & 15;
       amp = unsigned(x) & ((1u << w) - 1);
@@ -672,7 +694,7 @@ template <bool Predicted, bool Shared = false> struct CountedReader {
       p += refill ? 4 : 0;
     } else if (x < kFloor)
       return -1;
-    return int(v & 255);
+    return v ? int(v & 255) : -1;
   }
   bool done() const {
     for (auto v : states)
@@ -960,9 +982,11 @@ bool prefer_blocks(const uint8_t *data, size_t size, size_t packed) {
 
 #include "nop_jpeg_progressive.h"
 
-extern "C" int nr_encode_dct(const uint8_t *data, size_t size, size_t limit,
-                             unsigned workers, uint8_t **out,
-                             size_t *length) noexcept {
+// Reserve the record header in the final allocation for the native launcher.
+// The codec API continues to return only the JPEG payload.
+static int encode_dct_payload(const uint8_t *data, size_t size, size_t limit,
+                              unsigned workers, uint8_t **out, size_t *length,
+                              size_t prefix) noexcept {
   if (out)
     *out = nullptr;
   if (length)
@@ -984,7 +1008,7 @@ extern "C" int nr_encode_dct(const uint8_t *data, size_t size, size_t limit,
     int n = scan_rows(data, int(end), pos.data(), int(pos.size()), restart, bpr,
                       scan, false, true);
     if (n < 4)
-      return progressive::encode(data, size, limit, workers, out, length);
+      return progressive::encode(data, size, limit, workers, out, length, prefix);
     if (size_t(pos[1]) > kMaxHeader)
       return 0;
     dct::Codes codes;
@@ -1018,10 +1042,10 @@ extern "C" int nr_encode_dct(const uint8_t *data, size_t size, size_t limit,
     if (total > limit || total + size / 64 >= size ||
         dct::prefer_blocks(data, size, total))
       return 0;
-    Buffer result(static_cast<uint8_t *>(std::malloc(total)), nr_free);
+    Buffer result(static_cast<uint8_t *>(std::malloc(total + prefix)), nr_free);
     if (!result)
       return 0;
-    uint8_t *p = result.get();
+    uint8_t *p = result.get() + prefix;
     memcpy(p, hdr.data(), hdr.size());
     p += hdr.size();
     memcpy(p, data, pos[1]);
@@ -1040,6 +1064,26 @@ extern "C" int nr_encode_dct(const uint8_t *data, size_t size, size_t limit,
   } catch (...) {
     return 0;
   }
+}
+
+extern "C" int nr_encode_dct(const uint8_t *data, size_t size, size_t limit,
+                             unsigned workers, uint8_t **out,
+                             size_t *length) noexcept {
+  return encode_dct_payload(data, size, limit, workers, out, length, 0);
+}
+
+extern "C" int nr_encode_dct_record(const uint8_t *data, size_t size,
+                                    size_t limit, unsigned workers,
+                                    uint8_t **out, size_t *length) noexcept {
+  constexpr size_t prefix = 5;
+  if (!encode_dct_payload(data, size, limit > prefix ? limit - prefix : 0,
+                          workers, out, length, prefix))
+    return 0;
+  (*out)[0] = 15;
+  for (unsigned i = 0; i < 4; ++i)
+    (*out)[1 + i] = uint8_t(*length >> (8 * i));
+  *length += prefix;
+  return 1;
 }
 
 extern "C" int nr_decode_dct(const uint8_t *src, size_t n, size_t expected,

@@ -94,20 +94,24 @@ uint16_t hint_key(uint32_t history) {
 }
 
 bool pack_opcodes(const uint8_t* data, size_t size, uint8_t* output, size_t& capacity) {
-  auto pairs = std::make_unique<uint32_t[]>(65536);
   // Sample a bounded number of transitions, with an odd step to avoid
   // locking on the same instruction in common even-length sequences.
+  // The stride is at least floor(size / 32768) and at least one.
+  // Even a single repeated key receives fewer than 65536 samples.
   const size_t stride = (size / 32768) | 1;
+  auto pairs = std::make_unique<uint16_t[]>(65536);
   for (size_t i = 3; i < size; i += stride) {
     const unsigned history = (unsigned(data[i - 3]) << 16) | be16(data + i - 2);
     ++pairs[hint_key(history)];
   }
   // Each extra table costs space. Limit both its minimum usage and the
   // number of tables, even for input with uniformly distributed pairs.
+  // Large packets amortize more tables. Use smaller steps there while
+  // retaining the original cutoff search for the small selection probe.
   unsigned threshold = unsigned(size / stride / 4096 + 1);
   while (std::count_if(pairs.get(), pairs.get() + 65536,
                        [threshold](unsigned n) { return n >= threshold; }) > int(kExtra))
-    threshold *= 2;
+    threshold += size >= (256u << 10) ? (threshold + 1) / 2 : threshold;
   if (capacity < 2 + 2 * kExtra) return false;
   auto models = std::make_unique<OpcodeModels>();
   unsigned used = 256;
@@ -161,12 +165,16 @@ bool pack_opcodes(const uint8_t* data, size_t size, uint8_t* output, size_t& cap
     const unsigned cell = tables[models->index[hint_key(code >> 8)]][uint8_t(code)];
     const unsigned freq = cell >> 16;
     uint32_t x = states[j];
-    if ((x >> 22) >= freq) {
-      if (size_t(words - p) < 18) return false;
-      words -= 2;
-      put16(words, x);
-      x >>= 16;
+    // Reserve the four terminal states. Stage the low word when room
+    // permits and advance the stream only for states that need it.
+    const bool emit = (x >> 22) >= freq;
+    if (size_t(words - p) >= 18) {
+      put16(words - 2, x);
+    } else if (emit) {
+      return false;
     }
+    words -= 2 * emit;
+    x = emit ? x >> 16 : x;
     states[j] = (x / freq << 10) + x % freq + (cell & 65535);
     return true;
   };
@@ -1194,6 +1202,10 @@ static size_t encode_font(const uint8_t* data, size_t size, uint8_t* dst,
     if (hybrid) {
       const bool compact_table = (i == 0 || (grouped && i == 1)) && n <= (1u << 20);
       if (i == 5 || compact_table) quality = 4;
+      // The eight-job opcode path leaves room for deeper searches on
+      // compact composite glyphs and the low bytes of PUSHW operands.
+      if (jobs.opcode_ans && i == 4 && n <= (512u << 10)) quality = 4;
+      if (jobs.opcode_ans && i == 13 && n <= (1u << 20)) quality = 4;
       if (i == 5 && n >= (1u << 20)) parts = 2;
       if (i == 9 && n >= (256u << 10)) {
         // PUSH operands have already been removed. Repeated instruction

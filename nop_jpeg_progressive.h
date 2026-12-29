@@ -141,7 +141,7 @@ bool expand(const uint8_t *src, size_t n, uint8_t *out, size_t size) {
 }
 
 int encode(const uint8_t *src, size_t n, size_t limit, unsigned workers,
-           uint8_t **out, size_t *length) {
+           uint8_t **out, size_t *length, size_t prefix) {
   if (src[0] != 255 || src[1] != 216 || src[2] != 255) return 0;
   std::vector<Region> regions;
   Huffman tables[2][4];
@@ -187,9 +187,9 @@ int encode(const uint8_t *src, size_t n, size_t limit, unsigned workers,
   if (!count || total > limit || total + n / 128 >= n ||
       dct::prefer_blocks(src, n, total)) return 0;
   std::unique_ptr<uint8_t, decltype(&std::free)> payload(
-      static_cast<uint8_t *>(std::malloc(total)), std::free);
+      static_cast<uint8_t *>(std::malloc(total + prefix)), std::free);
   if (!payload) return 0;
-  auto *q = payload.get();
+  auto *q = payload.get() + prefix;
   memcpy(q, "NJP1", 4);
   q[4] = uint8_t(count);
   q += 5;
@@ -209,7 +209,7 @@ int encode(const uint8_t *src, size_t n, size_t limit, unsigned workers,
     q += r.packed.size();
     p = r.start + r.size;
   }
-  if (size_t(q - payload.get()) + n - p != total) return 0;
+  if (size_t(q - (payload.get() + prefix)) + n - p != total) return 0;
   memcpy(q, src + p, n - p);
   *out = payload.release();
   *length = total;

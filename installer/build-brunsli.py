@@ -213,6 +213,7 @@ def build(output_dir: Path, zig: Path | None = None) -> Path:
             subprocess.run(cxx + common_flags + [
                 "-dynamiclib", "-Wl,-install_name,@rpath/libnop-jpeg.dylib",
                 "-Wl,-dead_strip,-exported_symbol,_nr_decode,-exported_symbol,_nr_free,-exported_symbol,_nr_encode_auto,-exported_symbol,_nr_encode_dct",
+                "-Wl,-exported_symbol,_nr_encode_dct_record",
                 "-Wl,-exported_symbol,_nop_lanes_encode,-exported_symbol,_nop_lanes_decode",
                 "-Wl,-exported_symbol,_nop_planes_encode,-exported_symbol,_nop_planes_decode",
                 "-Wl,-exported_symbol,_nop_planes_quick,-exported_symbol,_nop_lanes_quick",
