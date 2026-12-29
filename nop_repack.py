@@ -1,10 +1,10 @@
 # SPDX-License-Identifier: GPL-3.0-only
-"""Optional byte-exact JPEG repacking through the bundled Brunsli codec.
+"""Optional byte-exact JPEG repacking through the bundled native codecs.
 
 The archive writer may treat ``None`` from :func:`encode` as a normal fallback
 to its existing codec. The native module is optional so archives created on a
-machine without Brunsli support remain readable by that machine's fallback
-path. The archive reader must reject a Brunsli member when the native module is
+machine without native support remain readable by that machine's fallback
+path. The archive reader must reject an encoded JPEG member when the native module is
 unavailable.
 """
 
@@ -60,15 +60,15 @@ def encode(data: bytes, mode: str, workers: int) -> bytes | None:
 
 
 def decode(payload: bytes, size: int) -> bytes:
-    """Decode a bounded Brunsli member to exactly ``size`` source bytes."""
+    """Decode a bounded JPEG member to exactly ``size`` source bytes."""
     if _native is None:
-        raise ValueError("Brunsli decoder is unavailable")
+        raise ValueError("JPEG decoder is unavailable")
     if not isinstance(payload, bytes) or len(payload) < len(BRUNSLI_PREFIX):
-        raise ValueError("invalid Brunsli payload")
-    if not payload.startswith((BRUNSLI_PREFIX, b"NJS1", b"NJS2")):
-        raise ValueError("invalid Brunsli signature")
+        raise ValueError("invalid JPEG payload")
+    if not payload.startswith((BRUNSLI_PREFIX, b"NJS1", b"NJS2", b"NJD1")):
+        raise ValueError("invalid JPEG signature")
     if len(payload) > MAX_PAYLOAD:
-        raise ValueError("Brunsli payload exceeds the configured limit")
+        raise ValueError("JPEG payload exceeds the configured limit")
     if not isinstance(size, int) or isinstance(size, bool) or not (0 <= size <= MAX_INPUT):
         raise ValueError("decoded JPEG size exceeds the configured limit")
     return _native.decode(payload, size, MAX_DECODE_PEAK)

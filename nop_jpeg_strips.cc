@@ -174,19 +174,29 @@ static bool read_huffman_tables(const uint8_t *p, int end,
   }
   return true;
 }
-int scan_rows(const uint8_t *p, int size, int *out, int capacity,
-              bool &restart_cuts, int &blocks_per_row) {
-  if (size < 10 || p[0] != 255 || p[1] != 216 || p[size - 2] != 255 ||
-      p[size - 1] != 217 || capacity < 11)
-    return 0;
+struct Scan {
   Huffman tables[2][4];
-  unsigned ids[4]{}, sub[4]{}, blocks[10]{}, dc[4]{}, ac[4]{};
+  unsigned rows = 0, cols = 0, blocks = 0, interval = 0;
+  unsigned ids[10]{}, dc[4]{}, ac[4]{};
+};
+
+int scan_rows(const uint8_t *p, int size, int *out, int capacity,
+              bool &restart_cuts, int &blocks_per_row, Scan &scan,
+              bool header_only = false) {
+  if (size < 10 || p[0] != 255 || p[1] != 216 ||
+      (!header_only && (p[size - 2] != 255 || p[size - 1] != 217)) || capacity < 11)
+    return 0;
+  auto &tables = scan.tables;
+  auto &blocks = scan.ids;
+  auto &dc = scan.dc;
+  auto &ac = scan.ac;
+  unsigned ids[4]{}, sub[4]{};
   int restart_interval = 0, nc = 0, block_count = 0, height_pos = 0, width = 0,
       height = 0, hmax = 0, vmax = 0, cursor = 2;
   while (cursor < size - 4 && p[cursor] == 255) {
     int marker = p[cursor + 1], length = big16(p + cursor + 2);
     int start = cursor + 4, end = cursor + 2 + length;
-    if (length < 2 || end > size - 2)
+    if (length < 2 || end > size - (header_only ? 0 : 2))
       return 0;
     if (marker == 0xc0) {
       if (nc || length < 11 || p[start] != 8)
@@ -245,6 +255,11 @@ int scan_rows(const uint8_t *p, int size, int *out, int capacity,
       if (int64_t(rows) * cols * block_count > 1000000 || rows < 8)
         return 0;
       blocks_per_row = cols * block_count;
+      scan.rows = rows;
+      scan.cols = cols;
+      scan.blocks = block_count;
+      scan.interval = restart_interval;
+      if (header_only) return end == size ? 4 : 0;
       if (restart_interval) {
         // An eighth restart resets both predictors and marker numbering.
         // At a row boundary the next scan is itself a standalone JPEG.
@@ -375,7 +390,7 @@ template <class Job> bool run_strips(size_t count, size_t workers, Job job) {
 // before launching any of the expensive Brunsli jobs.
 bool select_cuts(const int *positions, int n, int end, int blocks_per_row,
                  size_t count, bool by_bytes,
-                 std::array<Cut, kStripCount + 1> &cuts) {
+                 std::array<Cut, kStripCount + 1> &cuts, bool dct = false) {
   if (n < int(4 + 2 * (count - 1)))
     return false;
   const int head = positions[1], height = positions[2], row_height = positions[3];
@@ -386,7 +401,13 @@ bool select_cuts(const int *positions, int n, int end, int blocks_per_row,
     const int target = by_bytes ? head + int((end - 2 - head) * i / count)
                                 : int(rows * i / count);
     int best = 4;
-    for (int j = 6; j < n; j += 2) {
+    // DCT packets need complete, nonempty rows but do not need independent
+    // Brunsli memory estimates. Keep one cut for every remaining packet.
+    if (dct)
+      while (best < n && positions[best] <= cuts[i-1].row) best += 2;
+    int ceiling = dct ? n - 2 * int(count-i-1) : n;
+    if (best >= ceiling) return false;
+    for (int j = best + 2; j < ceiling; j += 2) {
       if (std::abs(positions[j + by_bytes] - target) <
           std::abs(positions[best + by_bytes] - target))
         best = j;
@@ -398,12 +419,12 @@ bool select_cuts(const int *positions, int n, int end, int blocks_per_row,
     const int rows_in_strip = cuts[i + 1].row - cuts[i].row;
     const int length = cuts[i + 1].offset - cuts[i].offset;
     if (length <= 2 || rows_in_strip <= 0 ||
-        size_t(rows_in_strip) * blocks_per_row > (256u << 20) / count / 256)
+        (!dct && size_t(rows_in_strip) * blocks_per_row > (256u << 20) / count / 256))
       return false;
     shortest = std::min(shortest, length);
     longest = std::max(longest, length);
   }
-  return count == 4 || longest <= shortest * 3 / 2;
+  return dct || count == 4 || longest <= shortest * 3 / 2;
 }
 
 int pack_strips(const uint8_t *data, size_t size, size_t end, size_t limit,
@@ -492,8 +513,9 @@ int encode_strips(const uint8_t *data, size_t size, size_t limit,
   std::array<int, 4 + 2 * 8192> positions;
   bool restarts = false;
   int blocks_per_row = 0;
+  Scan scan;
   int n = scan_rows(data, int(end), positions.data(), int(positions.size()),
-                    restarts, blocks_per_row);
+                    restarts, blocks_per_row, scan);
   if (n < 10)
     return 0;
   if (static_cast<size_t>(positions[1]) > kMaxHeader)
@@ -612,3 +634,5 @@ extern "C" int nr_decode_strips(const uint8_t *data, size_t size,
     return 0;
   }
 }
+
+#include "nop_jpeg_dct.h"

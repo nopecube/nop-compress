@@ -41,6 +41,8 @@ def encode_jpeg_runs(bytes data):
 cdef extern from "nop_brunsli_bridge.h" nogil:
     int nr_encode_auto(const uint8_t* data, size_t size, size_t max_output, unsigned workers,
                   uint8_t** output, size_t* output_size) noexcept
+    int nr_encode_dct(const uint8_t* data, size_t size, size_t max_output, unsigned workers,
+                  uint8_t** output, size_t* output_size) noexcept
     int nr_decode(const uint8_t* data, size_t size, size_t expected_size,
                   size_t max_input, size_t max_peak, uint8_t** output,
                   size_t* output_size) noexcept
@@ -49,6 +51,14 @@ cdef extern from "nop_brunsli_bridge.h" nogil:
 
 
 def encode(bytes data, size_t max_output, unsigned workers=4):
+    return _pack_jpeg(data, max_output, workers, False)
+
+
+def encode_dct(bytes data, size_t max_output, unsigned workers=6):
+    return _pack_jpeg(data, max_output, workers, True)
+
+
+cdef _pack_jpeg(bytes data, size_t max_output, unsigned workers, bint dct):
     cdef uint8_t* output = NULL
     cdef size_t output_size = 0
     cdef bytes result
@@ -58,7 +68,10 @@ def encode(bytes data, size_t max_output, unsigned workers=4):
     cdef const uint8_t* source = data
     cdef size_t size = len(data)
     with nogil:
-        ok = nr_encode_auto(source, size, max_output, workers, &output, &output_size)
+        if dct:
+            ok = nr_encode_dct(source, size, max_output, workers, &output, &output_size)
+        else:
+            ok = nr_encode_auto(source, size, max_output, workers, &output, &output_size)
     if not ok or output == NULL:
         return None
     try:
@@ -74,13 +87,13 @@ def decode(bytes data, size_t expected_size, size_t max_peak):
     cdef bytes result
     cdef int ok
     if not data or expected_size == 0 or max_peak == 0:
-        raise ValueError("invalid Brunsli decode limits")
+        raise ValueError("invalid JPEG decode limits")
     cdef const uint8_t* source = data
     cdef size_t size = len(data)
     with nogil:
         ok = nr_decode(source, size, expected_size, 64 << 20, max_peak, &output, &output_size)
     if not ok or output == NULL:
-        raise ValueError("invalid or oversized Brunsli payload")
+        raise ValueError("invalid or oversized JPEG payload")
     try:
         result = PyBytes_FromStringAndSize(<const char*>output, output_size)
     finally:

@@ -259,8 +259,8 @@ struct EncodePart {
 };
 
 // Flags may occupy two pieces. Opcode searches are more expensive than
-// plain coordinates, so give them up to three independently scheduled jobs.
-constexpr unsigned kOpcodeParts = 3;
+// plain coordinates, so give them up to six independently scheduled jobs.
+constexpr unsigned kOpcodeParts = 6;
 constexpr unsigned kMaxParts = kLanes + 1 + (kOpcodeParts - 1);
 
 struct EncodeJobs {
@@ -529,7 +529,29 @@ void operand_sizes(void* context, size_t index) {
   const Lane& ops = lanes[0];
   const Lane& counts = lanes[1];
   size_t ci = 0, values = 0, words = 0;
-  for (size_t i = 0; i < ops.size; ++i) {
+  size_t i = 0;
+#if defined(__aarch64__) && defined(__BYTE_ORDER__) && __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__
+  // Table lookups map fixed pushes to 1..8 and everything else to zero.
+  // The sum over 16 opcodes fits in a byte. Narrow the NPUSH comparison
+  // into one nibble per opcode to consume their counts in stream order.
+  const uint8x16_t widths = {1, 2, 3, 4, 5, 6, 7, 8};
+  for (; ops.size - i >= 16; i += 16) {
+    const uint8x16_t op = vld1q_u8(ops.data + i);
+    values += vaddvq_u8(vqtbl1q_u8(widths, vsubq_u8(op, vdupq_n_u8(176))));
+    words += vaddvq_u8(vqtbl1q_u8(widths, vsubq_u8(op, vdupq_n_u8(184))));
+    const auto eq = vceqq_u8(vshrq_n_u8(op, 1), vdupq_n_u8(32));
+    const auto nibbles = vshrn_n_u16(vreinterpretq_u16_u8(eq), 4);
+    uint64_t mask = vget_lane_u64(vreinterpret_u64_u8(nibbles), 0);
+    while (mask) {
+      const unsigned bit = __builtin_ctzll(mask);
+      const unsigned n = counts.data[ci++];
+      if (ops.data[i + (bit >> 2)] == 64) values += n;
+      else words += n;
+      mask &= ~(uint64_t(15) << bit);
+    }
+  }
+#endif
+  for (; i < ops.size; ++i) {
     const unsigned width = kPush[ops.data[i]];
     const unsigned n = (width & kVariable) ? counts.data[ci++] : (width & 15);
     values += (width & kWord) ? 0 : n;
@@ -544,22 +566,27 @@ void restore_range(void* context, size_t index) {
   item.ok = join_hints(item.part.data(), item.dst);
 }
 
-bool restore_hints(const Lane* fields, uint8_t* out) {
-  if (fields[0].size < (1u << 20)) return join_hints(fields, out);
-  std::array<HintRange, 6> ranges;
+constexpr size_t kParallelOps = 1u << 20;
+using HintRanges = std::array<HintRange, 6>;
+
+void count_pushes(const Lane& ops, HintRanges& ranges, size_t i) {
+  auto& part = ranges[i].part;
+  const size_t start = ops.size * i / ranges.size();
+  const size_t end = ops.size * (i + 1) / ranges.size();
+  part[0].data = ops.data + start;
+  part[0].size = end - start;
+  size_t pushes = 0;
+  for (size_t j = start; j < end; ++j) pushes += (ops.data[j] >> 1) == 32;
+  part[1].size = pushes;
+}
+
+bool restore_parallel_hints(const Lane* fields, uint8_t* out, HintRanges& ranges) {
   size_t count = 0;
-  for (size_t i = 0; i < ranges.size(); ++i) {
-    auto& part = ranges[i].part;
-    const size_t start = fields[0].size * i / ranges.size();
-    const size_t end = fields[0].size * (i + 1) / ranges.size();
-    part[0].data = fields[0].data + start;
-    part[0].size = end - start;
-    size_t pushes = 0;
-    for (size_t j = start; j < end; ++j)
-      pushes += (fields[0].data[j] >> 1) == 32;
+  for (auto& range : ranges) {
+    auto& part = range.part;
+    const size_t pushes = part[1].size;
     if (pushes > fields[1].size - count) return false;
     part[1].data = fields[1].data + count;
-    part[1].size = pushes;
     count += pushes;
   }
   if (count != fields[1].size) return false;
@@ -583,29 +610,32 @@ bool restore_hints(const Lane* fields, uint8_t* out) {
   return true;
 }
 
-// Restore independent streams concurrently. Use the original lane offsets
-// for the inverse layout so all writes remain disjoint, including the hint
-// stream, which spans exactly the combined size of lanes 9 through 13.
+// Count variable pushes alongside the independent transforms. Launch the
+// two range passes from the caller to avoid serializing nested dispatch_apply.
 struct RestoreGroup {
   uint8_t* source;
   uint8_t* target;
   Lane* lanes;
+  HintRanges& ranges;
   bool ok[6] = {};
 };
 
 void restore_group(void* ctx, size_t i) {
   auto& group = *static_cast<RestoreGroup*>(ctx);
-  constexpr unsigned order[] = {6, 7, 9, 0, 2, 3};
+  const Lane& ops = group.lanes[9];
+  const bool parallel = ops.size >= kParallelOps;
+  if (parallel) count_pushes(ops, group.ranges, i);
+  constexpr unsigned order[] = {6, 7, 0, 2, 3, 9};
   const unsigned idx = order[i];
   Lane& lane = group.lanes[idx];
   uint8_t* dst = group.target + (lane.data - group.source);
   if (idx == 9) {
-    group.ok[i] = restore_hints(group.lanes + 9, dst);
-  } else {
-    const Lane& flags = group.lanes[5];
-    group.ok[i] = transform<true>(idx, lane.data, dst, lane.size, flags.data, flags.size);
-    lane.data = dst;
+    group.ok[i] = parallel || join_hints(group.lanes + 9, dst);
+    return;
   }
+  const Lane& flags = group.lanes[5];
+  group.ok[i] = transform<true>(idx, lane.data, dst, lane.size, flags.data, flags.size);
+  lane.data = dst;
 }
 
 // A coordinate needs one byte when short, otherwise zero for a repeated
@@ -915,22 +945,26 @@ static size_t encode_font(const uint8_t* data, size_t size, uint8_t* dst,
     int window = (i == 0 || i == 1 || i == 13) ? 16 : 20;
     unsigned parts = 1;
     if (hybrid) {
-      if (i == 5 || (i == 0 && n <= (1u << 20))) quality = 4;
+      const bool compact_table = (i == 0 || (grouped && i == 1)) && n <= (1u << 20);
+      if (i == 5 || compact_table) quality = 4;
       if (i == 5 && n >= (1u << 20)) parts = 2;
       if (i == 9 && n >= (256u << 10)) {
         // PUSH operands have already been removed. Repeated instruction
         // sequences tend to be local. Use a 128 KiB history and a target
-        // of 2 MiB per job, with the same cuts for all worker counts.
+        // of 1 MiB per job, with the same cuts for all worker counts.
         quality = 2;
         window = 17;
-        constexpr size_t target = 2u << 20;
+        constexpr size_t target = 1u << 20;
         parts = std::min<size_t>(kOpcodeParts, (n + target - 1) / target);
       }
-      // Keep metadata local. Use longer matches on related flags and
-      // coordinates while leaving the byte-operand window at 1 MiB.
-      if (grouped && i == 2) quality = 1;
-      if (i == 0) window = 15;
-      if (i == 5 || i == 6 || i == 7) window = 21;
+      // Transposed contour ends favor short matches. Keep more history
+      // for the grouped table lane, coordinates, flags and byte operands.
+      if (grouped && i == 2) {
+        quality = 1;
+        window = 18;
+      }
+      if (i == 0) window = grouped ? 20 : 15;
+      if (i == 5 || i == 6 || i == 7 || (grouped && i == 11)) window = 21;
     }
     for (unsigned j = 0; j < parts; ++j) {
       auto& part = jobs.parts[jobs.count];
@@ -1024,11 +1058,12 @@ extern "C" int nop_font_decode(const uint8_t* data, size_t stored, uint8_t* dst,
 
   Buffer scratch(nullptr, std::free);
   uint8_t* hints = nullptr;
+  HintRanges ranges;
   if (grouped) {
     scratch.reset(static_cast<uint8_t*>(std::malloc(expected)));
     if (!scratch) return 0;
-    RestoreGroup group{buffer.get(), scratch.get(), fields};
-    dispatch_apply_f(6, DISPATCH_APPLY_AUTO, &group, restore_group);
+    RestoreGroup group{buffer.get(), scratch.get(), fields, ranges};
+    dispatch_apply_f(ranges.size(), DISPATCH_APPLY_AUTO, &group, restore_group);
     for (bool ok : group.ok) if (!ok) return 0;
     hints = scratch.get() + expected - hint_size;
   }
@@ -1041,7 +1076,12 @@ extern "C" int nop_font_decode(const uint8_t* data, size_t stored, uint8_t* dst,
   if (!grouped) {
     scratch.reset(static_cast<uint8_t*>(std::malloc(std::max<size_t>(1, hint_size))));
     hints = scratch.get();
-    if (!hints || !restore_hints(fields + 9, hints)) return 0;
+    if (!hints) return 0;
+    if (fields[9].size >= kParallelOps) {
+      for (size_t i = 0; i < ranges.size(); ++i) count_pushes(fields[9], ranges, i);
+    } else if (!join_hints(fields + 9, hints)) return 0;
   }
+  if (fields[9].size >= kParallelOps &&
+      !restore_parallel_hints(fields + 9, hints, ranges)) return 0;
   return glyphs(font, fields, {nullptr, hints, 0, hint_size, 0}, dst + start, length);
 }

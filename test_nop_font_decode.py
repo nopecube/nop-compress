@@ -154,7 +154,7 @@ class NativeFontSplit(unittest.TestCase):
     @unittest.skipUnless(hasattr(nop_repack._native, "encode_font_hybrid"), "requires Hybrid encoder")
     def test_hybrid_opcode_pieces_form_one_portable_stream(self):
         # 16,384 opcodes per glyph, excluding each PUSHB operand. The
-        # three pieces have uneven lengths and both cuts fall inside glyphs.
+        # five pieces have uneven lengths and all cuts fall inside glyphs.
         hints = b"\x01\x2f\x31\x17" * 4095 + b"\x01\x31\x17\xb0\x42"
         header = struct.pack(">hhhhhHH", 1, 0, 0, 0, 0, 1, len(hints))
         raw = bytes(self._repeated_glyph(header + hints + b"\x39\x01\0", 257))
@@ -232,14 +232,25 @@ class NativeFontSplit(unittest.TestCase):
         source[g + gs - 3] = 0xb0  # The last glyph has no successor.
         self.assertIsNone(fast(bytes(source), 2))
 
-        # Mix fixed and variable byte/word operands across decode ranges.
-        sequence = b"\x40\x02ab\x41\x01cd\xb0e\xb8fg" + b"\x01" * 17
+        # Exercise every fixed width and consecutive variable byte/word
+        # counts at different offsets inside the 16-opcode vectors.
+        fixed = b"".join(bytes([base + i]) + bytes([0x40 + i]) * ((i + 1) * width)
+                         for base, width in ((0xb0, 1), (0xb8, 2)) for i in range(8))
+        sequence = fixed + b"\x40\x02ab\x41\x01cd\x40\0\x41\0" + b"\x01" * 73
         program = (sequence * (n // len(sequence))).ljust(n, b"\x01")
         for i in range(count):
             at = g + i * len(glyph) + 14
             source[at:at + n] = program
         raw = bytes(source)
-        frame = fast(raw, 6)
+        self._check_parallel_operands(raw, fast(raw, 6))
+        hybrid = getattr(nop_repack._native, "encode_font_hybrid", None)
+        if hybrid is not None:
+            frame = hybrid(raw, 6)
+            self.assertEqual(frame, hybrid(raw, 1))
+            self.assertTrue(frame[3] & 128)
+            self._check_parallel_operands(raw, frame)
+
+    def _check_parallel_operands(self, raw, frame):
         decode = nop_repack._native.decode_font
         self.assertEqual(decode(frame, len(raw)), raw)
         # Keep all framing lengths and the total decoded length consistent

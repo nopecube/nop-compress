@@ -2,9 +2,11 @@
 
 [Turkish translation](docs/translations/tr/FORMAT.md)
 
-The 1.8.8 development reader adds [JPEG byte stuffing](#jpeg-byte-stuffing), two ICU byte layouts in method 14 and a grouped TrueType layout in method 16. Only archives using these extensions require the new reader. Use `--compatible` to disable all three when sharing with older installations. The signature and the digest coverage stay the same.
+The 1.8.9 development reader adds [parallel JPEG entropy coding](#parallel-jpeg-entropy-coding) for Hybrid. Its `NJD1` frames require the native codec.
 
-NOP 1.8 introduced methods 14–16 for large compressible files, JPEG and TrueType in Balanced and Maximum modes. With the optional native codecs, Fast and Hybrid can also write existing stream (14) and TrueType (16) frames. Both skip JPEG repacking (15). Hybrid may instead store repeated sequences from JPEG data in ordinary zlib blocks (1). Fast and Hybrid can reorder ICU resources within the existing NSI2 permutation and adjust individual TrueType field settings. These earlier choices remain available. The initial representations can be read by 1.8.0. Version requirements for later representations are listed below. `NSB1`, `NJS2`, and XOR-transformed TrueType channels require NOP 1.8.5. The `NSI2` representation with parallel resource tables requires NOP 1.8.6. `NPQ1` in method 13 and `NSB1` code 129 require NOP 1.8.7.
+Version 1.8.8 introduced [JPEG byte stuffing](#jpeg-byte-stuffing), two ICU byte layouts in method 14 and a grouped TrueType layout in method 16. Use `--compatible` to disable these extensions and `NJD1` when sharing with older installations. The signature and the digest coverage stay the same.
+
+NOP 1.8 introduced methods 14–16 for large compressible files, JPEG and TrueType in Balanced and Maximum modes. With the optional native codecs, Fast and Hybrid can also write existing stream (14) and TrueType (16) frames. Fast skips JPEG repacking. Hybrid may use method 15 for baseline JPEGs, method 17 for byte stuffing or ordinary zlib blocks (1) for repeated sequences. Fast and Hybrid can reorder ICU resources within the existing NSI2 permutation and adjust individual TrueType field settings. These earlier choices remain available. The initial representations can be read by 1.8.0. Version requirements for later representations are listed below. `NSB1`, `NJS2`, and XOR-transformed TrueType channels require NOP 1.8.5. The `NSI2` representation with parallel resource tables requires NOP 1.8.6. `NPQ1` in method 13 and `NSB1` code 129 require NOP 1.8.7.
 
 NOP 1.7 adds method 13, which covers an entire file. It is available in all compression modes. `--compatible` disables this method.
 
@@ -84,6 +86,40 @@ Methods 14–16 are written in the first and only frame of a file. Each requires
 
 The TrueType channels, in order, are file bytes outside `glyf`, 10-byte glyph headers, contour end indices, instruction lengths, non-simple glyph bodies, original flag sequences, X coordinates, Y coordinates, padding, opcodes, variable PUSH counts, PUSH bytes, high bytes of PUSH words, and low bytes of PUSH words. Headers and end indices are separated into columns by byte position within the record. The `loca` table gives the original glyph boundaries. The decoder consumes the expected bytes from each channel and writes them to their original locations, including gaps.
 
+### Parallel JPEG entropy coding
+
+The 1.8.9 native reader recognizes `NJD1`, a method 15 frame for an 8-bit baseline JPEG with one interleaved sequential Huffman scan. The writer reads the quantized DCT coefficient symbols directly. It never converts the image to pixels. Each of six packets covers consecutive complete minimum coded unit (MCU) rows and can be decoded independently. The original JPEG predictors remain implicit in the DC differences.
+
+All frame integers are little-endian. The JPEG header retains its own byte order.
+
+1. The four ASCII bytes `NJD1` precede two `uint32` values giving the length of the JPEG header through the end of SOS and the length of the suffix after EOI.
+2. Six triples of `uint32` follow in scan order. Each gives the number of MCU rows, the original entropy byte count including stuffing and any restart markers, and the stored packet size. All three values must be positive. Each stored packet must be shorter than its original bytes.
+3. The 84-byte frame header is followed by the original JPEG header, the verbatim suffix and the six packets in order. To reconstruct the JPEG, write the JPEG header, the six reconstructed ranges, the EOI marker `FF D9` and the suffix.
+
+The Hybrid writer can fall back to ordinary blocks for repeated file sizes in a directory batch so matching blocks can use the dictionary. If a short repeating pattern is detected in the scan, the writer compares the sizes of the DCT and ordinary JPEG block representations, including framing. These decisions do not change how a frame is decoded.
+
+The source is 256 KiB through 8 MiB, with a header of at most 64 KiB and a suffix of at most 1,024 bytes. The scan has 2–4 components, at most 10 blocks per MCU, at least eight MCU rows and at most 1,000,000 blocks. Each packet represents at most 3 MiB of entropy data. Row totals must match SOF0 dimensions and sampling factors. Lengths must account for the complete frame and exactly the declared file size. The native decoder requires a workspace allowance of 12 MiB in addition to the output.
+
+#### Packet models
+
+Each packet starts with 42 probability tables in ascending context order. A table starts with a one-byte symbol count. Each entry contains the one-byte JPEG symbol and a positive `uint16` frequency. Symbols strictly increase. Nonempty tables sum to 2,048. An empty table cannot be referenced. Each symbol owns a consecutive interval of slots starting at the sum of the preceding frequencies.
+
+Process blocks in SOS order using their respective DC and AC Huffman tables. Let `c` be the zero-based SOF0 component index and `ch` equal 0 for the first component and 1 otherwise. Brackets below evaluate to 1 for true and 0 for false. For each component track the number `a` of non-EOB AC symbols in its most recent block, initially zero at each packet.
+
+- The DC context is `3*ch + [a>0] + [a>5]`. The DC symbol is a category `d` from 0 through 11. Begin the AC scan at position `j=1` with `w=d+[a>3]` and `u=0`.
+- The AC context is `6 + 18*ch + 3*band + [w>1] + [w>3]`. The band is the number of thresholds in `1, 3, 6, 10, 21` strictly below the next zigzag position `j`.
+- AC symbol 0 ends the block. Otherwise set `k=j+(symbol>>4)` and reject `k>=64`. The low nibble `b` is 1–10, or zero only for the 16-zero run `F0`. Set `w=b+[u>=3 and 2*u>=k]`, increment `u` and continue at `j=k+1`. Reaching 64 ends the block without an EOB. Store `a=u` for this component.
+
+#### Packet decoder
+
+Two `uint32` rANS states follow the tables. Both start at or above 65,536. The rest is a stream of `uint16` words shared by both states. Alternate states for successive symbols, starting with state zero, including DC, EOB and zero runs. Refilling a state below 65,536 consumes one word and replaces the state with `(state<<16) | word`. Reject missing words.
+
+1. For the selected state `x`, find the symbol whose interval contains `slot=x & 2047`. With interval start `s` and frequency `f`, set `x=(x>>11)*f+slot-s` and refill if needed.
+2. The next `symbol & 15` low bits of this same state are the original JPEG amplitude bits. Take them verbatim, shift the state right by that count and refill again if needed.
+3. Write the canonical Huffman code from the original DHT followed by the amplitude bits, most significant bit first. Reject missing or ambiguous symbol assignments. Stuff each entropy byte `FF` with a following zero.
+
+With a nonzero DRI, every packet starts on a restart boundary. At each internal restart, pad to a byte boundary with one bits and write the original `FF D0` through `FF D7` sequence cyclically, counting from the first MCU of the image. Continue the probability model within the packet. Without DRI, internal packet boundaries must already be byte-aligned. Pad the final scan byte with one bits when needed. At each packet end both states must equal 65,536, the packet must be exhausted and the reconstructed byte count must match. The writer falls back when these conditions cannot reproduce the input exactly.
+
 ### Grouped TrueType channels
 
 A set bit 31 in the method 16 offset requires reader 1.8.8 and an original file of at least 1 MiB. The transforms below run before channel compression. Reverse them after decompression and any XOR reconstruction. Channels are numbered from zero. Each retains its length.
@@ -140,7 +176,7 @@ Each record contains a `uint8` method, a `uint32` payload length, and a payload 
 | 11 | Text block separating decimal digits and hexadecimal fields (NOP 1.5) |
 | 13 | File-wide XOR rules (1.7) or NPQ1 numeric records (1.8.7) |
 | 14 | Independent LZMA2 file, transformed Brotli stream, or parallel resource tables and binary slices (NOP 1.8.7) |
-| 15 | JPEG repacked with Brunsli (NOP 1.8) |
+| 15 | JPEG repacked with Brunsli (NOP 1.8) or `NJD1` (1.8.9) |
 | 16 | TrueType channels (NOP 1.8), optionally grouped (1.8.8) |
 | 17 | JPEG byte stuffing with an exception table (NOP 1.8.8) |
 | 252 | Conversion between binary data and Base64 text with new bytes (NOP 1.2) |

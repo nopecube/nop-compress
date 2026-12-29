@@ -17,6 +17,7 @@
 
 namespace {
 constexpr size_t kMin = 16u << 20, kMax = 64u << 20, kChunk = 3u << 20;
+constexpr size_t kLargeDictionary = 2u << 20;
 constexpr size_t kClasses = 4, kHeader = 4 + 2 * kClasses, kRecords = 25001;
 using Counts = std::array<size_t, kClasses>;
 
@@ -182,7 +183,9 @@ void choose_layout(const uint8_t *src, Region &row) {
         header + 20 <= row.length && !p[8] && (u32(p + header + 16) & 7) == 0;
     const bool byte_table = row.group == 0 && p[2] == 0xda && p[3] == 0x27 &&
         (!memcmp(p + 12, "Brk ", 4) || !memcmp(p + 12, "unam", 4));
-    row.layout = byte_trie || byte_table ? 1 : 2;
+    // Keep ResB header and key bytes in order within each half.
+    const bool resource_keys = row.group == 1 && row.section == 0;
+    row.layout = byte_trie || byte_table || resource_keys ? 1 : 2;
 }
 
 struct Chunk {
@@ -356,7 +359,16 @@ bool arrange(const std::vector<Region> &rows, const Counts &counts,
                             if (effort == Effort::Hybrid && rows[begin].group == 3 &&
                                 c.length >= (1u << 20))
                                 c.converter_window = plane ? 20 : 21;
-                            if (c.quick == 2 || (!plane && effort == Effort::Quick))
+                            // Grouped dictionary codes benefit from a deeper
+                            // search. Start these smaller, expensive jobs
+                            // alongside the converter high bytes.
+                            if (effort == Effort::Hybrid && rows[begin].group == 2 &&
+                                !plane && length >= kLargeDictionary) {
+                                c.quick = 4;
+                                c.priority = 4 * c.length;
+                            } else if (c.converter_window == 20)
+                                c.priority = 2 * c.length;
+                            else if (c.quick == 2 || (!plane && effort == Effort::Quick))
                                 c.priority = c.length;
                         }
                     }
@@ -466,19 +478,25 @@ static size_t encode_planes(const uint8_t *src, size_t size, uint8_t *dst, unsig
         if (!classify(src, size, rows, counts, fast)) return 0;
         std::vector<Chunk> chunks;
         std::unique_ptr<uint8_t[]> planes(new uint8_t[size]);
-        if (effort == Effort::Hybrid)
-            for (auto &row : rows) choose_layout(src, row);
+        size_t dictionary_bytes = 0;
+        if (effort == Effort::Hybrid) {
+            for (auto &row : rows) {
+                choose_layout(src, row);
+                if (row.group == 2) dictionary_bytes += row.length;
+            }
+        }
         if (!arrange<true>(rows, counts, src, planes.get(), &chunks, workers, effort)) return 0;
         if (!parallel(chunks, workers, [&](Chunk &c) {
             c.encoded.reset(new uint8_t[c.length]);
             size_t stored = c.length;
             c.bytes = planes.get() + c.offset;
             if (c.sample_high) {
-                // A mixed plane can have short repeats across several scripts.
-                // Search two candidates there. One suffices for long runs.
+                // On mixed-script data, spend the extra search time on
+                // a large dictionary's low plane when one is available.
                 const size_t matches = matching_pairs(c.bytes, c.length);
                 if (matches >= kSamplePairs * 3 / 4) c.quick = 2;
-                else if (matches >= kSamplePairs / 2) c.quick = 3;
+                else if (matches >= kSamplePairs / 2 && dictionary_bytes < kLargeDictionary)
+                    c.quick = 3;
             }
             // Bound the quality-2 history to 1 MiB in Hybrid. Repetitive
             // text high bytes use half that. Converters keep their own window.

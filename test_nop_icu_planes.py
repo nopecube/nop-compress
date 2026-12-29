@@ -214,11 +214,19 @@ class ResourcePlanes(unittest.TestCase):
         pages = bytes(i % 17 for i in range(256))
         pattern = bytes(b for b in pages for _ in range(3))
         data[start+1:end:2] = (pattern * (1 + count // len(pattern)))[:count]
-        raw = bytes(data)
         hybrid = nop_repack._native.encode_stream_hybrid
-        result = hybrid(raw, 1)
-        self.assertEqual(result, hybrid(raw, 8))
-        self.assertEqual(codec.decode(result, len(raw)), raw)
+        # Move the Dict entry across the two-MiB search threshold.
+        for length in ((2 << 20) - 16, 2 << 20):
+            with self.subTest(dictionary_bytes=length):
+                buf = bytearray(data)
+                offset = len(buf) - length
+                struct.pack_into("<I", buf, 40 + 2 * 8, offset - 32)
+                buf[offset+2:offset+4] = b"\xda\x27"
+                buf[offset+12:offset+16] = b"Dict"
+                raw = bytes(buf)
+                result = hybrid(raw, 1)
+                self.assertEqual(result, hybrid(raw, 8))
+                self.assertEqual(codec.decode(result, len(raw)), raw)
 
     @unittest.skipUnless(hasattr(nop_repack._native, "encode_stream_hybrid"),
                          "hybrid native resource codec not built")
@@ -237,6 +245,12 @@ class ResourcePlanes(unittest.TestCase):
         hybrid = nop_repack._native.encode_stream_hybrid
         frame = hybrid(raw, 1)
         self.assertEqual(struct.unpack_from("<H", frame, 6)[0], 4)
+        # The byte-oriented key prefix uses layout 1. The aligned string
+        # and table ranges still use the paired byte layout.
+        words = struct.unpack_from("<7I", frame, 12)
+        self.assertIn((1 << 28) | start, words)
+        self.assertIn((2 << 28) | (start + 32 + 4 * 128), words)
+        self.assertIn((2 << 28) | (start + 32 + 4 * 1024), words)
         self.assertEqual(frame, hybrid(raw, 8))
         self.assertEqual(codec.decode(frame, len(raw)), raw)
 

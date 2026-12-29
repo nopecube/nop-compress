@@ -353,11 +353,23 @@ def _tree_signature(root, initial, writer=None, *, visit=None, plan=None, skippe
             if entry.startswith(b"F"):
                 writer.file(path, info)
 
-    if isinstance(writer, _Writer) and writer.whole_prefetch_enabled:
+    if isinstance(writer, _Writer) and (writer.whole_prefetch_enabled or
+                                        (writer.mode == "hybrid" and not writer.compatible)):
         iterator = iter(walk)
         try:
             # Include nearby subdirectories in the same bounded lookahead.
             while batch := list(islice(iterator, 256)):
+                if writer.mode == "hybrid":
+                    # Whole-file JPEG frames bypass the block dictionary.
+                    # Keep potential duplicates in its bounded history even
+                    # with one worker and no asynchronous prefetch.
+                    seen = set()
+                    writer.shared_sizes.clear()
+                    for entry, _, info in batch:
+                        if entry.startswith(b"F") and 256 << 10 <= info.st_size <= 8 << 20:
+                            if info.st_size in seen:
+                                writer.shared_sizes.add(info.st_size)
+                            seen.add(info.st_size)
                 writer.prefetch_whole_files(batch)
                 for item in batch:
                     consume(item)
@@ -665,6 +677,7 @@ class _Writer:
             executor and workers > 1 and mode in ("fast", "balanced", "max", "hybrid") and
             not embedded and not compatible
         )
+        self.shared_sizes = set()
         self.whole_prefetch = {}
         self.whole_prefetch_pending = deque()
         self.whole_prefetch_bytes = 0
@@ -695,6 +708,9 @@ class _Writer:
             if codec is None:
                 continue
             kind, encode = codec
+            # A declined DCT trial must still reach the JPEG block fallback.
+            if self.mode == "hybrid" and kind == nop_whole.JPEG:
+                continue
             # Large codecs can occupy the critical path long after nearby
             # small members finish. Give their internal lanes a wider pool.
             inner_workers = (self.workers if info.st_size >= 16 << 20
@@ -1143,6 +1159,8 @@ class _Writer:
         if codec is None:
             return False
         kind, encode = codec
+        if self.mode == "hybrid" and kind == nop_whole.JPEG and size in self.shared_sizes:
+            return False
         data = first
         if size != len(first):
             source.seek(0)

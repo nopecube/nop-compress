@@ -185,6 +185,8 @@ static inline size_t nop_jpeg_deflate_runs(const uint8_t *data, size_t n, uint8_
             probe = pos + 8;
         }
     }
+#else
+    (void)markers; /* Only the Darwin prefix encoder uses the marker count. */
 #endif
     for (;;) {
         size_t start = n, end = n;

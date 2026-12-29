@@ -16,6 +16,11 @@ def dimensions(kind, size, stored):
     return kind in (STREAM, JPEG, FONT) and 0 < stored <= size <= LIMIT
 
 
+def _hybrid_jpeg(data, mode, workers):
+    from nop_repack import _native
+    return _native.encode_dct(data, len(data), min(6, workers))
+
+
 def _fast_font(data, mode, workers):
     from nop_repack import _native
     if mode == "hybrid" and hasattr(_native, "encode_font_hybrid"):
@@ -34,8 +39,11 @@ def encoder(first, size, mode="balanced"):
     if size < 65536 or size > LIMIT:
         return None
     if mode in ("fast", "hybrid"):
-        # Only try the low-effort transforms supported by the loaded module.
-        # Ordinary blocks remain the fallback, including for JPEG data.
+        if mode == "hybrid" and 256 << 10 <= size <= 8 << 20 and first.startswith(b"\xff\xd8\xff"):
+            import nop_repack
+            if hasattr(nop_repack._native, "encode_dct") and not nop_repack.prefer_literal(first, size):
+                return JPEG, _hybrid_jpeg
+            return None
         if first.startswith(b"\0\1\0\0") and 256 << 10 <= size <= 32 << 20:
             from nop_repack import _native
             return (FONT, _fast_font) if hasattr(_native, "encode_font_fast") else None

@@ -62,15 +62,15 @@ Copyright © NOPECUBE LLC. The GPL-covered materials come without any warranty, 
 
 ## Compression and speed
 
-Try **Hybrid** in the 1.8.8 development source with `python3 nop.py c Project -m hybrid -o Project.nop`. With the [optional native codecs](BUILD.md#optional-native-acceleration), Hybrid can remove JPEG stuffing bytes, group related bytes in ICU tables and store differences within TrueType columns.
+Try **Hybrid** in the 1.8.9 development source with `python3 nop.py c Project -m hybrid -o Project.nop`. With the [optional native codecs](BUILD.md#optional-native-acceleration), Hybrid can encode quantized JPEG coefficients in parallel, group related bytes in ICU tables and store differences within TrueType columns.
 
-Archives that use these encodings require a NOP 1.8.8 reader with the necessary codecs. Add `--compatible` when packing to avoid the new encodings. The Microsoft Store app and GitHub 1.8.7 downloads are unchanged.
+The new `NJD1` JPEG frames require the 1.8.9 reader and its native codec. Use `--compatible` to avoid these frames when sharing unencrypted archives with older versions. The Microsoft Store app and the 1.8.7 downloads on GitHub are unchanged.
 
-On our **171-file folder**, Hybrid used **60,087,230 bytes**, down from 61,525,983. Maximum made the smallest archive at 53,422,428 bytes. Hybrid packed the folder in 0.1395 s and extracted it in 0.1289 s. Fast took 0.1113 s and 0.1278 s, respectively.
+On our **171-file folder**, Hybrid used **58,926,145 bytes**, compared with 60,087,230 for Hybrid 1.8.8 and 53,422,428 for Maximum. Hybrid packed the folder in 0.1520 s and extracted it in 0.1593 s. Fast took 0.0954 s and 0.1214 s, respectively.
 
-These are median times from 51 folder rounds for Fast and Hybrid and three for Maximum on one Mac with the native launcher. System load varied. Every restored file matched the original by SHA-256. The Python CLI and published packages may give different results.
+These are median times from 51 folder rounds for Fast and Hybrid on one Mac with the native launcher. We also measured Maximum and Hybrid 1.8.8 in three rounds. Every restored file matched the original by SHA-256. The Python CLI and published packages may give different results.
 
-[All three workloads and test methods](BENCHMARKS.md#hybrid-lossless-transforms) · [Round totals](docs/transform-rounds.csv) · [Earlier Hybrid results](BENCHMARKS.md#hybrid-resource-comparison) · [Five alternatives](BENCHMARKS.md#source-build-comparison)
+[All three workloads and test methods](BENCHMARKS.md#hybrid-dct-comparison) · [Round totals](docs/dct-rounds.csv) · [Earlier Hybrid results](BENCHMARKS.md#hybrid-lossless-transforms) · [Five alternatives](BENCHMARKS.md#source-build-comparison)
 
 ## NOP 1.8.7 downloads and benchmarks
 
