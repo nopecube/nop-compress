@@ -105,7 +105,10 @@ static inline size_t nop_jpeg_fast_deflate(const uint8_t *data, size_t n, uint8_
     for (;;) {
         size_t start = n, end = n;
         unsigned distance = 0;
-        for (; probe + 8 <= n; probe += 24) {
+        /* Flat regions often contain several short repetitions in a row.
+         * Tighten the spacing for the next 64 KiB after a match and spend
+         * fewer probes on the noisy parts of the scan. */
+        for (; probe + 8 <= n; probe += (pos && probe - pos < 65536 ? 12 : 64)) {
             const uint8_t *p = data + probe;
             if (!nop_jpeg_probe(p)) continue;
             for (unsigned d = 1; d <= 32; ++d) {
@@ -113,7 +116,7 @@ static inline size_t nop_jpeg_fast_deflate(const uint8_t *data, size_t n, uint8_
                 size_t lo = probe, hi = probe + 8;
                 while (lo > pos && lo > d && data[lo-1] == data[lo-d-1]) --lo;
                 while (hi < n && data[hi] == data[hi-d]) ++hi;
-                if (hi - lo >= 28) { start = lo; end = hi; distance = d; break; }
+                if (hi - lo >= 16) { start = lo; end = hi; distance = d; break; }
             }
             if (distance) break;
         }
@@ -137,7 +140,7 @@ static inline size_t nop_jpeg_fast_deflate(const uint8_t *data, size_t n, uint8_
         header = 1;
         used += k;
         pos = end;
-        probe = end + 24;
+        probe = end + 8;
     }
     if (n - used < 137) return 0;
     /* Finish with an empty final stored block. */

@@ -217,7 +217,8 @@ def build(output_dir: Path, zig: Path | None = None) -> Path:
                 "-Wl,-exported_symbol,_nop_planes_encode,-exported_symbol,_nop_planes_decode",
                 "-Wl,-exported_symbol,_nop_planes_quick,-exported_symbol,_nop_lanes_quick",
                 "-Wl,-exported_symbol,_nop_lanes_hybrid,-exported_symbol,_nop_planes_hybrid",
-                "-Wl,-exported_symbol,_nop_font_decode,-exported_symbol,_nop_font_quick", "-llzma", "-lz",
+                "-Wl,-exported_symbol,_nop_font_decode,-exported_symbol,_nop_font_quick",
+                "-Wl,-exported_symbol,_nop_font_hybrid", "-llzma", "-lz",
                 "-o", str(decoder), str(bridge_object), str(strips_object), *map(str, objects),
             ], check=True)
 

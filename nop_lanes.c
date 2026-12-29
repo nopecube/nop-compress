@@ -71,7 +71,8 @@ static int lane_inflate(const uint8_t *src, size_t size, uint8_t *data, size_t u
 
 #include "nop_slices.h"
 
-static size_t encode_lanes(const uint8_t *src, size_t size, uint8_t *dst, int effort) {
+static size_t encode_lanes(const uint8_t *src, size_t size, uint8_t *dst, int effort,
+                           unsigned workers) {
     if (!src || !dst || size < (512u << 10) || size > MAX_BYTES) return 0;
     unsigned width = 0;
     size_t used = size;
@@ -80,7 +81,8 @@ static size_t encode_lanes(const uint8_t *src, size_t size, uint8_t *dst, int ef
     int universal = !memcmp(src, "\xca\xfe\xba\xbe", 4) &&
                     !src[4] && !src[5] && !src[6] && src[7] >= 2 && src[7] <= 32;
     if (universal) {
-        size_t bytes = slice_streams(src, size - HEADER - 1, dst+HEADER, size, 0, effort == 2 ? 4 : effort ? 1 : 6);
+        size_t bytes = slice_streams(src, size - HEADER - 1, dst+HEADER, size, 0,
+                                     effort == 2 ? 4 : effort ? 1 : 6, workers);
         if (bytes) {
             memcpy(dst, "NSB1", 4);
             dst[4] = SLICES;
@@ -117,17 +119,22 @@ static size_t encode_lanes(const uint8_t *src, size_t size, uint8_t *dst, int ef
 }
 
 size_t nop_lanes_encode(const uint8_t *src, size_t size, uint8_t *dst) {
-    return encode_lanes(src, size, dst, 0);
+    return encode_lanes(src, size, dst, 0, 2);
+}
+
+size_t nop_lanes_speed(const uint8_t *src, size_t size, uint8_t *dst,
+                       unsigned workers, int hybrid) {
+    return workers ? encode_lanes(src, size, dst, hybrid ? 2 : 1, workers) : 0;
 }
 
 size_t nop_lanes_quick(const uint8_t *src, size_t size, uint8_t *dst) {
-    return encode_lanes(src, size, dst, 1);
+    return nop_lanes_speed(src, size, dst, 2, 0);
 }
 
 /* A longer search on interleaved executable slices recovers shared code
    across subtypes. Keep the short search on independent record lanes. */
 size_t nop_lanes_hybrid(const uint8_t *src, size_t size, uint8_t *dst) {
-    return encode_lanes(src, size, dst, 2);
+    return nop_lanes_speed(src, size, dst, 8, 1);
 }
 
 int nop_lanes_decode(const uint8_t *src, size_t size, uint8_t *dst, size_t expected) {
@@ -137,7 +144,7 @@ int nop_lanes_decode(const uint8_t *src, size_t size, uint8_t *dst, size_t expec
     size_t used = 0;
     for (unsigned i = 0; i < 4; ++i) used |= (size_t)src[5+i] << (8*i);
     if (width == SLICES)
-        return used == expected && slice_streams(src+HEADER, size-HEADER, dst, expected, 1, 0) == expected;
+        return used == expected && slice_streams(src+HEADER, size-HEADER, dst, expected, 1, 0, 2) == expected;
     if (!used || used > expected || (width != LINES &&
         (!width || width > 64 || used != expected))) return 0;
     uint8_t *data = width == 1 ? dst : (uint8_t *)malloc(used);

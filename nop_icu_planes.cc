@@ -232,9 +232,12 @@ bool arrange(const std::vector<Region> &rows, const Counts &counts,
                             (rows[begin].group == 0 && c.length <= (2u << 20)))
                             c.quick = 2;
                         if (effort != Effort::Standard) {
-                            // Search farther in the low bytes of resource text
-                            // only in Hybrid. Dispatch expensive searches first.
-                            if (effort == Effort::Hybrid && rows[begin].group == 1 && !plane)
+                            // The sorted resource group ends with 32-bit tables.
+                            // Their odd bytes need a longer search than UTF-16
+                            // high bytes. Limit that extra work to the last chunk.
+                            const bool table_tail = i + 1 == parts && rows[begin+n-1].section == 2;
+                            if (effort == Effort::Hybrid && rows[begin].group == 1 &&
+                                (!plane || table_tail))
                                 c.quick = 2;
                             if (c.quick == 2 || (!plane && effort == Effort::Quick))
                                 c.priority = c.length;

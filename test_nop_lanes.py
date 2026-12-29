@@ -149,6 +149,31 @@ class NativeLanes(unittest.TestCase):
         # normal lanes, never changing or dropping bytes from the original.
         self.roundtrip(raw[:36]+bytes(4)+raw[40:], 1)
 
+    @unittest.skipUnless(hasattr(nop_repack._native, "encode_stream_hybrid"),
+                         "native hybrid codec not built")
+    def test_hybrid_family_streams_span_multiple_stripes(self):
+        rng = random.Random(279)
+        header = bytearray(struct.pack(">II", 0xcafebabe, 4))
+        offset, pieces = 4096, []
+        for i, cpu in enumerate((0x1000007, 0x1000007, 0x100000c, 0x100000c)):
+            # Include branch markers at a stripe boundary and a short final tail.
+            stripe = rng.randbytes(16384) * 32
+            body = stripe[:-2] + b"\xe9\xff\xe8\x00\x00\x00\xff" + stripe + rng.randbytes(i + 1)
+            header.extend(struct.pack(">5I", cpu, i, offset, len(body), 0))
+            pieces.append(body)
+            offset += len(body)
+        raw = bytes(header).ljust(4096, b"\x02") + b"".join(pieces)
+        frame = nop_repack._native.encode_stream_hybrid(raw, 3)
+        for limit in (1, 2, 6):
+            self.assertEqual(frame, nop_repack._native.encode_stream_hybrid(raw, limit))
+        self.assertIsNone(nop_repack._native.encode_stream_hybrid(raw, 0))
+        self.assertEqual(frame[:5], b"NSB1\x81")
+        self.assertEqual(hashlib.sha256(codec.decode(frame, len(raw))).digest(),
+                         hashlib.sha256(raw).digest())
+        for corrupt in (frame[:-1], frame + b"\0"):
+            with self.assertRaises(ValueError):
+                codec.decode(corrupt, len(raw))
+
     def test_unfiltered_tar_and_full_stream_consumption(self):
         data = bytearray(b"file data\0" * 80000)
         data[257:263] = b"ustar\0"

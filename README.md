@@ -62,13 +62,13 @@ Copyright © NOPECUBE LLC. The GPL-covered materials come without any warranty, 
 
 ## Compression and speed
 
-Try **Hybrid** from source with `python3 nop.py c Project -m hybrid -o Project.nop`. With the [optional native codecs](BUILD.md#optional-native-acceleration), Hybrid now looks for repetitions in JPEG streams, groups related ICU text and adapts its settings to TrueType fields.
+Try **Hybrid** from source with `python3 nop.py c Project -m hybrid -o Project.nop`. With the [optional native codecs](BUILD.md#optional-native-acceleration), Hybrid adapts its search to JPEG and ICU content. On macOS it can also compress parts of a TrueType font or a universal executable in parallel.
 
-On our **171-file folder**, the new Hybrid build used **62,501,412 bytes**, down from 63,427,009. It took 0.1228 s to pack and 0.1244 s to extract. Fast took 0.1191 s and 0.1249 s. Maximum made the smallest archive at 53,422,428 bytes.
+On our **171-file folder**, the new Hybrid build used **62,041,950 bytes**, down from 62,501,412. It took 0.1131 s to pack and 0.1224 s to extract. Fast took 0.1054 s and 0.1218 s. Maximum made the smallest archive at 53,422,428 bytes.
 
-Times are medians of 51 rounds on one Mac with the native launcher. All file hashes matched. The Python CLI and published downloads may give different results.
+We report median times from 51 folder rounds for Fast and Hybrid and three for Maximum on one Mac with the native launcher. All file hashes matched. The Python CLI and published downloads may give different results.
 
-[See all three workloads and methods](BENCHMARKS.md#jpeg-icu-and-truetype-on-macos) · [Round totals](docs/density-rounds.csv) · [Earlier Hybrid results](BENCHMARKS.md#hybrid-mode-on-macos) · [Five alternatives](BENCHMARKS.md#source-build-comparison)
+[See all three workloads and methods](BENCHMARKS.md#hybrid-stream-comparison) · [Round totals](docs/compact-rounds.csv) · [Earlier Hybrid results](BENCHMARKS.md#jpeg-icu-and-truetype-on-macos) · [Five alternatives](BENCHMARKS.md#source-build-comparison)
 
 ## NOP 1.8.7 downloads and benchmarks
 

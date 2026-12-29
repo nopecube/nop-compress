@@ -22,6 +22,7 @@ int nop_font_decode(const uint8_t *data, size_t stored, uint8_t *dst, size_t exp
 
 /* dst has size bytes and does not overlap data. Zero means use the fallback. */
 size_t nop_font_quick(const uint8_t *data, size_t size, uint8_t *dst, unsigned workers);
+size_t nop_font_hybrid(const uint8_t *data, size_t size, uint8_t *dst, unsigned workers);
 
 #ifdef __cplusplus
 }

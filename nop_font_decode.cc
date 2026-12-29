@@ -115,37 +115,68 @@ void store32(uint8_t* p, uint32_t n) {
 
 // Encode independent Brotli streams. The caller concatenates them in field
 // order, regardless of which jobs finish first.
+struct EncodePart {
+  unsigned lane;
+  size_t offset, length, stored;
+  int quality, window;
+  std::unique_ptr<uint8_t[]> packed;
+
+  size_t cost() const {
+    // The longer match search on flags and tables can outweigh a larger
+    // coordinate lane. Start those jobs early enough to overlap them.
+    return length * (quality >= 4 ? 4 : quality >= 2 ? 2 : 1);
+  }
+};
+
 struct EncodeJobs {
-  std::array<unsigned, kLanes> order;
   std::array<Bytes, kLanes> raw;
-  std::array<std::unique_ptr<uint8_t[]>, kLanes> packed;
-  std::array<size_t, kLanes> stored{};
+  // Only the flag lane may split into two parts.
+  std::array<EncodePart, kLanes + 1> parts;
+  std::array<EncodePart*, kLanes + 1> order;
+  unsigned count = 0;
   std::atomic<unsigned> next{0};
   std::atomic<bool> ok{true};
 };
+
+bool encode_part(EncodePart& part, const Bytes& lane) {
+  const uint8_t* input = lane.data() + part.offset;
+  uint8_t* output = part.packed.get();
+  if (part.length == lane.size()) {
+    const size_t capacity = part.stored;
+    return BrotliEncoderCompress(part.quality, part.window, BROTLI_MODE_GENERIC,
+                                 part.length, input, &part.stored, output) &&
+           part.stored && part.stored <= capacity;
+  }
+  // FLUSH byte-aligns the first part. STREAM_OFFSET omits the second
+  // header, so both readers still see a single, ordinary Brotli stream.
+  const bool last = part.offset != 0;
+  auto* state = BrotliEncoderCreateInstance(nullptr, nullptr, nullptr);
+  if (!state) return false;
+  size_t avail = part.length, left = part.stored;
+  const bool ok = BrotliEncoderSetParameter(state, BROTLI_PARAM_QUALITY, part.quality) &&
+      BrotliEncoderSetParameter(state, BROTLI_PARAM_LGWIN, part.window) &&
+      BrotliEncoderSetParameter(state, BROTLI_PARAM_STREAM_OFFSET, part.offset) &&
+      BrotliEncoderCompressStream(state, last ? BROTLI_OPERATION_FINISH : BROTLI_OPERATION_FLUSH,
+                                  &avail, &input, &left, &output, nullptr) &&
+      !avail && !BrotliEncoderHasMoreOutput(state) && (!last || BrotliEncoderIsFinished(state));
+  BrotliEncoderDestroyInstance(state);
+  part.stored -= left;
+  return ok && part.stored;
+}
 
 void encode_worker(void* ctx, size_t) {
   auto& jobs = *static_cast<EncodeJobs*>(ctx);
   while (jobs.ok.load(std::memory_order_relaxed)) {
     const unsigned index = jobs.next.fetch_add(1, std::memory_order_relaxed);
-    if (index >= kLanes) return;
-    const unsigned i = jobs.order[index];
-    auto& input = jobs.raw[i];
-    auto& output = jobs.packed[i];
-    if (input.empty()) continue;
-    size_t stored = jobs.stored[i];
-    // Keep opcodes on the shortest search. Use a stronger local search
-    // for compact font tables and independent operand streams.
-    const int quality = i == 9 ? 0 : (i == 0 || i == 2 || i == 4) ? 2 : 1;
-    const int window = (i == 0 || i == 1 || i == 13) ? 16 : 20;
-    if (!BrotliEncoderCompress(quality, window, BROTLI_MODE_GENERIC, input.size(), input.data(),
-                               &stored, output.get()) || !stored || stored > jobs.stored[i]) {
+    if (index >= jobs.count) return;
+    auto& part = *jobs.order[index];
+    if (!encode_part(part, jobs.raw[part.lane])) {
       jobs.ok.store(false, std::memory_order_relaxed);
       return;
     }
-    jobs.stored[i] = stored;
   }
 }
+
 void worker(void* ctx, size_t) {
   auto& jobs = *static_cast<Jobs*>(ctx);
   while (jobs.ok.load(std::memory_order_relaxed)) {
@@ -595,8 +626,8 @@ bool nop_font_split(const uint8_t* data, size_t size, size_t start, size_t lengt
   return split_all(data, size, start, length, fields, 1);
 }
 
-extern "C" size_t nop_font_quick(const uint8_t* data, size_t size, uint8_t* dst,
-                                 unsigned workers) try {
+static size_t encode_font(const uint8_t* data, size_t size, uint8_t* dst,
+                          unsigned workers, bool hybrid) try {
   if (!data || !dst || !workers || size < (256u << 10) || size > kLimit ||
       be32(data) != 0x00010000) return 0;
   const size_t count = be16(data + 4);
@@ -645,18 +676,35 @@ extern "C" size_t nop_font_quick(const uint8_t* data, size_t size, uint8_t* dst,
   }
   size_t raw = 0;
   for (unsigned i = 0; i < kLanes; ++i) {
-    jobs.order[i] = i;
     const size_t n = jobs.raw[i].size();
     raw += n;
-    if (n) {
-      jobs.stored[i] = BrotliEncoderMaxCompressedSize(n);
-      jobs.packed[i].reset(new uint8_t[jobs.stored[i]]);
+    if (!n) continue;
+    // Preserve the fast profile on high-entropy coordinates and operands.
+    // For Hybrid, spend more search on flags and compact font tables.
+    int quality = i == 9 ? 0 : (i == 0 || i == 2 || i == 4) ? 2 : 1;
+    int window = (i == 0 || i == 1 || i == 13) ? 16 : 20;
+    if (hybrid) {
+      if (i == 5 || (i == 0 && n <= (1u << 20))) quality = 4;
+      if (i == 0) window = 20;
+    }
+    const unsigned parts = (hybrid && i == 5 && n >= (1u << 20)) ? 2 : 1;
+    for (unsigned j = 0; j < parts; ++j) {
+      auto& part = jobs.parts[jobs.count];
+      jobs.order[jobs.count++] = &part;
+      part.lane = i;
+      part.offset = n * j / parts;
+      part.length = n * (j + 1) / parts - part.offset;
+      part.quality = quality;
+      part.window = window;
+      part.stored = BrotliEncoderMaxCompressedSize(part.length) + (parts > 1 ? 64 : 0);
+      part.packed.reset(new uint8_t[part.stored]);
     }
   }
   if (raw != size) return 0;
-  std::sort(jobs.order.begin(), jobs.order.end(), [&](unsigned i, unsigned j) {
-    return jobs.raw[i].size() > jobs.raw[j].size();
-  });
+  std::sort(jobs.order.begin(), jobs.order.begin() + jobs.count,
+            [hybrid](const EncodePart* a, const EncodePart* b) {
+              return hybrid ? a->cost() > b->cost() : a->length > b->length;
+            });
   if (workers > 1 && size >= (1u << 20)) {
     dispatch_apply_f(std::min(6u, workers), DISPATCH_APPLY_AUTO, &jobs, encode_worker);
   } else {
@@ -666,19 +714,34 @@ extern "C" size_t nop_font_quick(const uint8_t* data, size_t size, uint8_t* dst,
   store32(dst, start);
   store32(dst + 4, length);
   size_t pos = kHeader;
+  unsigned next = 0;
   for (unsigned i = 0; i < kLanes; ++i) {
-    const size_t n = jobs.stored[i];
-    if (n >= size - pos) return 0;
+    const size_t begin = pos;
+    while (next < jobs.count && jobs.parts[next].lane == i) {
+      const auto& part = jobs.parts[next++];
+      if (part.stored >= size - pos) return 0;
+      std::memcpy(dst + pos, part.packed.get(), part.stored);
+      pos += part.stored;
+    }
+    const size_t n = pos - begin;
     const uint32_t method = n ? ((i == 11 && use_xor) ? 3u : 1u) : 0;
     store32(dst + 8 + 8 * i, jobs.raw[i].size());
     store32(dst + 12 + 8 * i, (method << 30) | n);
-    if (n) std::memcpy(dst + pos, jobs.packed[i].get(), n);
-    pos += n;
   }
   return pos;
 } catch (...) {
   // No allocation failure may cross the C interface.
   return 0;
+}
+
+extern "C" size_t nop_font_quick(const uint8_t* data, size_t size, uint8_t* dst,
+                                 unsigned workers) {
+  return encode_font(data, size, dst, workers, false);
+}
+
+extern "C" size_t nop_font_hybrid(const uint8_t* data, size_t size, uint8_t* dst,
+                                  unsigned workers) {
+  return encode_font(data, size, dst, workers, true);
 }
 
 extern "C" int nop_font_decode(const uint8_t* data, size_t stored, uint8_t* dst, size_t expected) {

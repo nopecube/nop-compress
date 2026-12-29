@@ -56,6 +56,16 @@ size_t pack(const uint8_t *src, size_t n, uint8_t *out) {
                         b"\xfe" + rng.randbytes(80) + repeated[:1024] + b"\xff\xd9")
                 self.assertTrue(self.check(data))
 
+    def test_clusters_of_short_matches_after_a_long_run(self):
+        rng = random.Random(128)
+        cluster = b"".join(rng.randbytes(33) + b"abc" * 9 for _ in range(160))
+        for gap in (0, 65535, 65536, 131073):
+            data = bytes(2048) + cluster + rng.randbytes(gap) + bytes(256) + cluster
+            size = self.check(data)
+            self.assertGreater(size, 0)
+            # The short runs should contribute beyond the two solid spans.
+            self.assertGreater(len(data) - size, 2048 + 256 + 3000)
+
     def test_stored_blocks_and_entropy_data(self):
         rng = random.Random(131)
         for size in (65534, 65535, 65536, 131070, 131071, 488177):

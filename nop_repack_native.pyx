@@ -142,8 +142,7 @@ def large_progressive(bytes prefix, size_t size):
 
 cdef extern from "nop_lanes.h" nogil:
     size_t nop_lanes_encode(const uint8_t*, size_t, uint8_t*) noexcept
-    size_t nop_lanes_hybrid(const uint8_t*, size_t, uint8_t*) noexcept
-    size_t nop_lanes_quick(const uint8_t*, size_t, uint8_t*) noexcept
+    size_t nop_lanes_speed(const uint8_t*, size_t, uint8_t*, unsigned, int) noexcept
     int nop_lanes_decode(const uint8_t*, size_t, uint8_t*, size_t) noexcept
 
 
@@ -183,12 +182,14 @@ cdef extern from * nogil:
     #else
     static int nop_font_decode(const uint8_t*, size_t, uint8_t*, size_t) { return 0; }
     static size_t nop_font_quick(const uint8_t*, size_t, uint8_t*, unsigned) { return 0; }
+    static size_t nop_font_hybrid(const uint8_t*, size_t, uint8_t*, unsigned) { return 0; }
     static bool nop_font_split(const uint8_t*, size_t, size_t, size_t,
                                std::vector<uint8_t>*) { return false; }
     #endif
     """
     int nop_font_decode(const uint8_t*, size_t, uint8_t*, size_t) noexcept
     size_t nop_font_quick(const uint8_t*, size_t, uint8_t*, unsigned) noexcept
+    size_t nop_font_hybrid(const uint8_t*, size_t, uint8_t*, unsigned) noexcept
     bint nop_font_split(const uint8_t*, size_t, size_t, size_t,
                         vector[uint8_t]*) except +
 
@@ -209,6 +210,14 @@ def split_font(bytes data, size_t start, size_t length):
 
 
 def encode_font_fast(bytes data, unsigned workers):
+    return _speed_font(data, workers, False)
+
+
+def encode_font_hybrid(bytes data, unsigned workers):
+    return _speed_font(data, workers, True)
+
+
+cdef object _speed_font(bytes data, unsigned workers, bint hybrid):
     """Return an ordinary method-16 payload or decline the native fast path."""
     cdef size_t size = len(data), stored
     if not (256 << 10) <= size <= (32 << 20) or not workers:
@@ -217,7 +226,7 @@ def encode_font_fast(bytes data, unsigned workers):
     cdef uint8_t* dst = <uint8_t*><char*>out
     cdef const uint8_t* src = data
     with nogil:
-        stored = nop_font_quick(src, size, dst, workers)
+        stored = nop_font_hybrid(src, size, dst, workers) if hybrid else nop_font_quick(src, size, dst, workers)
     return out[:stored] if 0 < stored < size else None
 
 
@@ -259,7 +268,7 @@ cdef object _speed_stream(bytes data, unsigned workers, bint hybrid):
     cdef uint8_t* dst = <uint8_t*><char*>out
     with nogil:
         if size <= (8 << 20):
-            stored = nop_lanes_hybrid(src, size, dst) if hybrid else nop_lanes_quick(src, size, dst)
+            stored = nop_lanes_speed(src, size, dst, workers, hybrid)
         elif hybrid:
             stored = nop_planes_hybrid(src, size, dst, workers)
         else:

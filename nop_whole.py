@@ -18,6 +18,8 @@ def dimensions(kind, size, stored):
 
 def _fast_font(data, mode, workers):
     from nop_repack import _native
+    if mode == "hybrid" and hasattr(_native, "encode_font_hybrid"):
+        return _native.encode_font_hybrid(data, workers)
     return _native.encode_font_fast(data, workers)
 
 

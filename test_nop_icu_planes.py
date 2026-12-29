@@ -110,6 +110,26 @@ class ResourcePlanes(unittest.TestCase):
         self.assertEqual(hashlib.sha256(codec.decode(wire, len(self.raw))).digest(),
                          hashlib.sha256(self.raw).digest())
 
+    @unittest.skipUnless(hasattr(nop_repack._native, "encode_stream_hybrid"),
+                         "hybrid native resource codec not built")
+    def test_hybrid_resource_tables_cross_plane_chunks(self):
+        # A split resource with a long table section, plus a second ResB
+        # whose physical offset has two names in the package index.
+        data = bytearray(self.raw)
+        start = 1024
+        struct.pack_into("<H", data, start, 32)
+        data[start+36] = 7
+        struct.pack_into("<I", data, start+40, 128)
+        struct.pack_into("<I", data, start+60, 1024)
+        alias = 5 << 20
+        data[alias+12:alias+16] = b"ResB"
+        raw = bytes(data)
+        hybrid = nop_repack._native.encode_stream_hybrid
+        frame = hybrid(raw, 1)
+        self.assertEqual(struct.unpack_from("<H", frame, 6)[0], 4)
+        self.assertEqual(frame, hybrid(raw, 8))
+        self.assertEqual(codec.decode(frame, len(raw)), raw)
+
     @unittest.skipUnless(hasattr(nop_repack._native, "encode_stream_fast"),
                          "fast native resource codec not built")
     def test_record_splits_and_partial_last_lane_are_deterministic(self):

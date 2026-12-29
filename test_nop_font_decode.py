@@ -13,6 +13,17 @@ from test_nop_font import hinted_font
 
 
 class FontCodecDispatch(unittest.TestCase):
+    def test_hybrid_uses_the_optional_font_encoder_when_present(self):
+        import nop_whole
+        module = SimpleNamespace(encode_font_fast=lambda data, workers: (b"quick", workers))
+        with patch.object(nop_repack, "_native", module):
+            kind, encode = nop_whole.encoder(b"\0\1\0\0", 1 << 20, "hybrid")
+            self.assertEqual(kind, nop_whole.FONT)
+            self.assertEqual(encode(b"font", "hybrid", 3), (b"quick", 3))
+            module.encode_font_hybrid = lambda data, workers: (b"hybrid", workers)
+            self.assertEqual(encode(b"font", "hybrid", 2), (b"hybrid", 2))
+            self.assertEqual(encode(b"font", "fast", 1), (b"quick", 1))
+
     def test_coordinate_window_and_legacy_optional_module(self):
         calls = []
         def encode(data, coordinates=False):
@@ -47,13 +58,10 @@ class FontCodecDispatch(unittest.TestCase):
 @unittest.skipUnless(sys.platform == "darwin" and hasattr(nop_repack._native, "split_font"),
                      "native font splitter requires the macOS codec")
 class NativeFontSplit(unittest.TestCase):
-    def test_quick_parallel_glyph_splits_preserve_cross_boundary_pushes(self):
-        # Equal-sized glyphs put an exact boundary halfway through the table.
-        # The format stores one continuous instruction stream across glyphs.
-        count, n = 256, 16384
+    @staticmethod
+    def _repeated_glyph(glyph, count):
         head = bytearray(54)
         head[50:52] = b"\x00\x01"
-        glyph = struct.pack(">hhhhhHH", 1, 0, 0, 0, 0, 1, n) + b"\x01" * n + b"\x39\x01"
         tables = [(b"head", head), (b"glyf", glyph * count),
                   (b"maxp", struct.pack(">IH", 0x00010000, count)),
                   (b"loca", b"".join(struct.pack(">I", i * len(glyph))
@@ -63,7 +71,31 @@ class NativeFontSplit(unittest.TestCase):
         for tag, data in tables:
             directory.extend(struct.pack(">4sIII", tag, 0, 76 + len(body), len(data)))
             body.extend(data)
-        source = directory + body
+        return directory + body
+
+    @unittest.skipUnless(hasattr(nop_repack._native, "encode_font_hybrid"), "requires Hybrid encoder")
+    def test_hybrid_parallel_flags_form_one_portable_stream(self):
+        # The midpoint falls inside a glyph in an odd-length flag lane.
+        flags = b"\x30\x31" * 2047 + b"\x30"
+        hints = b"\x01" * 512
+        header = struct.pack(">hhhhhHH", 1, 0, 0, 0, 0, len(flags) - 1, len(hints))
+        raw = bytes(self._repeated_glyph(header + hints + flags + b"\0", 257))
+        hybrid = nop_repack._native.encode_font_hybrid
+        frame = hybrid(raw, 6)
+        self.assertIsNotNone(frame)
+        self.assertEqual(frame, hybrid(raw, 1))
+        self.assertEqual(nop_repack._native.decode_font(frame, len(raw)), raw)
+        with patch.object(nop_repack._native, "decode_font", return_value=None):
+            self.assertEqual(nop_font.decode(frame, len(raw)), raw)
+        self.assertIsNone(hybrid(raw, 0))
+        self.assertIsNone(hybrid(raw[:-1], 4))
+
+    def test_quick_parallel_glyph_splits_preserve_cross_boundary_pushes(self):
+        # Equal-sized glyphs put an exact boundary halfway through the table.
+        # The format stores one continuous instruction stream across glyphs.
+        count, n = 256, 16384
+        glyph = struct.pack(">hhhhhHH", 1, 0, 0, 0, 0, 1, n) + b"\x01" * n + b"\x39\x01"
+        source = self._repeated_glyph(glyph, count)
         g, gs, _ = nop_font._layout(source)
         fast = nop_repack._native.encode_font_fast
         for cross_boundary in (False, True):

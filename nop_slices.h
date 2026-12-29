@@ -7,6 +7,12 @@
 #if defined(__APPLE__) || defined(__linux__)
 #include <pthread.h>
 #endif
+#if defined(__APPLE__)
+#include <dispatch/dispatch.h>
+#endif
+#if defined(__aarch64__) && defined(__ARM_NEON) && defined(__AARCH64EL__)
+#include <arm_neon.h>
+#endif
 #define SLICES 129u
 #define STRIPE (512u << 10)
 
@@ -52,6 +58,21 @@ static int layout(const uint8_t *src, size_t available, size_t size, slice_layou
    change the high byte of a skipped instruction during the inverse scan. */
 static void branch_offsets(uint8_t *p, size_t n, size_t offset, int reverse) {
     for (size_t i=0; i+4<n; ++i) {
+#if defined(__aarch64__) && defined(__ARM_NEON) && defined(__AARCH64EL__)
+        if (n-i >= 16) {
+            uint8x16_t op = vshrq_n_u8(vld1q_u8(p+i), 1);
+            uint8x16_t hits = vceqq_u8(op, vdupq_n_u8(0xe8u >> 1));
+            /* One nibble per input byte, in little-endian address order. */
+            uint8x8_t pairs = vshrn_n_u16(vreinterpretq_u16_u8(hits), 4);
+            uint64_t mask = vget_lane_u64(vreinterpret_u64_u8(pairs), 0);
+            if (!mask) {
+                i += 15;
+                continue;
+            }
+            i += (size_t)__builtin_ctzll(mask) >> 2;
+            if (i + 4 >= n) break;
+        }
+#endif
         if (p[i] != 0xe8 && p[i] != 0xe9) continue;
         if (p[i+4] == 0 || p[i+4] == 255) {
             uint32_t v = p[i+1] | (p[i+2]<<8) | (p[i+3]<<16);
@@ -69,7 +90,83 @@ typedef struct {
     const uint8_t *src;
     uint8_t *dst;
     int decode, success, quality;
+    unsigned workers;
 } slice_task;
+
+#if defined(__APPLE__)
+/* Each segment contains an entire stripe of every subtype. Flush the
+   nonfinal segments at byte boundaries and omit subsequent Brotli headers.
+   The result is one normal stream per family, read by existing decoders. */
+typedef struct {
+    const uint8_t *src;
+    uint8_t *dst;
+    size_t start, size, capacity, stored;
+    unsigned postfix;
+    BrotliEncoderOperation op;
+} slice_segment;
+
+static void encode_segment(void *context, size_t index) {
+    slice_segment *part = (slice_segment *)context + index;
+    BrotliEncoderState *state = BrotliEncoderCreateInstance(NULL, NULL, NULL);
+    if (!state) return;
+    const uint8_t *src = part->src + part->start;
+    uint8_t *dst = part->dst + part->start;
+    size_t left = part->size, available = part->capacity;
+    int ok = BrotliEncoderSetParameter(state, BROTLI_PARAM_QUALITY, 5) &&
+             BrotliEncoderSetParameter(state, BROTLI_PARAM_NPOSTFIX, part->postfix) &&
+             BrotliEncoderSetParameter(state, BROTLI_PARAM_LGWIN, 22) &&
+             BrotliEncoderSetParameter(state, BROTLI_PARAM_SIZE_HINT, (uint32_t)left) &&
+             BrotliEncoderSetParameter(state, BROTLI_PARAM_STREAM_OFFSET, (uint32_t)part->start) &&
+             BrotliEncoderCompressStream(state, part->op, &left, &src, &available, &dst, NULL) &&
+             !left && !BrotliEncoderHasMoreOutput(state) &&
+             (part->op == BROTLI_OPERATION_FLUSH || BrotliEncoderIsFinished(state));
+    if (ok) part->stored = part->capacity - available;
+    BrotliEncoderDestroyInstance(state);
+}
+
+typedef struct {
+    slice_segment *parts;
+    size_t count, workers;
+} segment_jobs;
+
+static void segment_worker(void *context, size_t index) {
+    const segment_jobs *jobs = (const segment_jobs *)context;
+    for (; index < jobs->count; index += jobs->workers)
+        encode_segment(jobs->parts, index);
+}
+
+static int parallel_slices(slice_task *t, const uint8_t *buf) {
+    const size_t group = STRIPE * (t->last - t->first);
+    /* Merge short tails to retain context and cap the number of encoders. */
+    const size_t count = (t->raw + group - 1 - (group >> 2)) / group;
+    slice_segment parts[4];
+    if (count < 2 || count > 4 || (count - 1) * group >= t->packed) return 0;
+    /* Favor four-byte-aligned distances for ARM instructions. */
+    int x86 = t->s->x86[t->first];
+    for (size_t i = 0; i < count; ++i) {
+        int last = i + 1 == count;
+        size_t start = i * group;
+        parts[i] = (slice_segment){
+            buf, t->dst, start, last ? t->raw - start : group,
+            last ? t->packed - start : group, 0,
+            x86 ? 0 : 2,
+            last ? BROTLI_OPERATION_FINISH : BROTLI_OPERATION_FLUSH
+        };
+    }
+    /* Keep identical segment boundaries even for a single worker. */
+    segment_jobs jobs = {parts, count, t->workers < count ? t->workers : count};
+    if (jobs.workers == 1) segment_worker(&jobs, 0);
+    else dispatch_apply_f(jobs.workers, DISPATCH_APPLY_AUTO, &jobs, segment_worker);
+    size_t total = 0;
+    for (size_t i = 0; i < count; ++i) {
+        if (!parts[i].stored) return 0;
+        if (i) memmove(t->dst + total, t->dst + parts[i].start, parts[i].stored);
+        total += parts[i].stored;
+    }
+    t->packed = total;
+    return 1;
+}
+#endif
 
 static void *slice_work(void *context) {
     slice_task *t = (slice_task *)context;
@@ -96,6 +193,13 @@ static void *slice_work(void *context) {
         else memcpy(buf+pos, t->src+s->table, gap);
         pos += gap;
     }
+#if defined(__APPLE__)
+    if (pos == t->raw && !t->decode && t->quality == 4 && t->last - t->first >= 2 &&
+        parallel_slices(t, buf)) {
+        t->success = 1;
+        goto done;
+    }
+#endif
     if (pos == t->raw)
         t->success = t->decode || BrotliEncoderCompress(t->quality, 22, BROTLI_MODE_GENERIC,
                                                         pos, buf, &t->packed, t->dst);
@@ -105,9 +209,9 @@ done:
 }
 
 static size_t slice_streams(const uint8_t *src, size_t stored, uint8_t *dst,
-                            size_t expected, int decode, int quality) {
+                            size_t expected, int decode, int quality, unsigned workers) {
     slice_layout s;
-    if (!layout(src, stored, expected, &s)) return 0;
+    if (!workers || !layout(src, stored, expected, &s)) return 0;
     size_t header = s.table + 4;
     if (stored <= header || expected <= header) return 0;
     size_t left = s.off[s.split] - s.table, right = expected-s.off[s.split];
@@ -116,14 +220,15 @@ static size_t slice_streams(const uint8_t *src, size_t stored, uint8_t *dst,
         (decode && stored-header-split > right)) return 0;
     /* Encoding uses disjoint fixed-capacity output windows. Move the second
        compressed region only after both tasks have finished. */
+    unsigned second = workers > 1 ? workers / 2 : 1;
     slice_task a = {&s, 0, s.split, left, split, decode ? src+header : src,
-                    decode ? dst : dst+header, decode, 0, quality};
+                    decode ? dst : dst+header, decode, 0, quality, workers - workers / 2};
     slice_task b = {&s, s.split, s.count, right, stored-header-split,
                     decode ? src+header+split : src,
-                    decode ? dst : dst+header+split, decode, 0, quality};
+                    decode ? dst : dst+header+split, decode, 0, quality, second};
 #if defined(__APPLE__) || defined(__linux__)
     pthread_t worker;
-    int started = pthread_create(&worker, NULL, slice_work, &b) == 0;
+    int started = workers > 1 && pthread_create(&worker, NULL, slice_work, &b) == 0;
     if (!started) slice_work(&b);
     slice_work(&a);
     if (started) pthread_join(worker, NULL);
