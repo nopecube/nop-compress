@@ -29,6 +29,7 @@ struct Region {
     size_t start, length = 0, group = 0;
     std::string_view name, directory;
     uint32_t type = 0, section = 1;
+    uint8_t page = 0;
 };
 
 // ResB packs keys, 16-bit strings and 32-bit tables into a single item.
@@ -69,7 +70,25 @@ void group_sections(const uint8_t *src, std::vector<Region> &rows, Counts &count
     }
 }
 
-bool classify(const uint8_t *src, size_t size, std::vector<Region> &rows, Counts &counts) {
+// Related UTF-16 string data can live in distant resources. Cluster string
+// sections by the most frequent high byte in a bounded, evenly spaced sample.
+// This is only a permutation hint. No Unicode validity or alignment beyond
+// the checked NSI2 region boundaries is needed to reconstruct the input.
+uint8_t dominant_page(const uint8_t *data, size_t length) {
+    std::array<uint8_t, 256> histogram{};
+    const size_t step = 2 * std::max<size_t>(1, length / 64);
+    uint8_t peak = 0, page = 0;
+    for (size_t i = 1; i < length; i += step) {
+        uint8_t byte = data[i];
+        if (++histogram[byte] > peak) {
+            peak = histogram[byte];
+            page = byte;
+        }
+    }
+    return page;
+}
+
+bool classify(const uint8_t *src, size_t size, std::vector<Region> &rows, Counts &counts, bool fast) {
     if (src[2] != 0xda || src[3] != 0x27 || src[8] || memcmp(src + 12, "CmnD", 4)) return false;
     size_t base = u16(src);
     if (base < 16 || base > size - 4) return false;
@@ -119,24 +138,35 @@ bool classify(const uint8_t *src, size_t size, std::vector<Region> &rows, Counts
     // Require actual resource data, not just a CmnD signature.
     if (counts[0] == rows.size()) return false;
     group_sections(src, rows, counts);
-    std::stable_sort(rows.begin() + 1, rows.end(), [](const Region &a, const Region &b) {
+    if (fast) {
+        for (auto &row : rows) {
+            if (row.group == 1 && row.section == 1)
+                row.page = dominant_page(src + row.start, row.length);
+        }
+    }
+    std::stable_sort(rows.begin() + 1, rows.end(), [fast](const Region &a, const Region &b) {
         if (a.group != b.group) return a.group < b.group;
         if (a.section != b.section) return a.section < b.section;
         if (a.type != b.type) return a.type < b.type;
+        if (a.page != b.page) return a.page < b.page;
         if (a.directory != b.directory) return a.directory < b.directory;
+        if (fast && a.length != b.length) return a.length < b.length;
         if (a.length / 4096 != b.length / 4096) return a.length < b.length;
         return a.name < b.name;
     });
     return true;
 }
 
+enum class Effort { Standard, Quick, Hybrid };
+
 struct Chunk {
     size_t offset, length;
     const uint8_t *bytes = nullptr;
     size_t stored = 0;
     int quality = 6, quick = 1;
+    size_t priority = 0;
     std::unique_ptr<uint8_t[]> encoded;
-    size_t cost() const { return length + stored; }
+    size_t cost() const { return length + stored + priority; }
 };
 
 // Batch small records and split large records into independent ranges of
@@ -172,7 +202,8 @@ bool parallel(std::vector<Job> &chunks, unsigned workers, Fn run);
 // bytes. Every region is even in length. No implicit alignment or padding.
 template<bool Encode>
 bool arrange(const std::vector<Region> &rows, const Counts &counts,
-             const uint8_t *input, uint8_t *output, std::vector<Chunk> *chunks, unsigned workers = 8) {
+             const uint8_t *input, uint8_t *output, std::vector<Chunk> *chunks,
+             unsigned workers = 8, Effort effort = Effort::Standard) {
     constexpr size_t limit = 512u << 10;  // Byte pairs per job.
     std::vector<Lane> lanes;
     size_t begin = 0, offset = 0;
@@ -200,6 +231,14 @@ bool arrange(const std::vector<Region> &rows, const Counts &counts,
                         if (rows[begin].group == 3 ||
                             (rows[begin].group == 0 && c.length <= (2u << 20)))
                             c.quick = 2;
+                        if (effort != Effort::Standard) {
+                            // Search farther in the low bytes of resource text
+                            // only in Hybrid. Dispatch expensive searches first.
+                            if (effort == Effort::Hybrid && rows[begin].group == 1 && !plane)
+                                c.quick = 2;
+                            if (c.quick == 2 || (!plane && effort == Effort::Quick))
+                                c.priority = c.length;
+                        }
                     }
                     chunks->push_back(std::move(c));
                 }
@@ -278,15 +317,16 @@ bool expand(const Chunk &c, uint8_t *dst) {
 }
 }  // namespace
 
-static size_t encode_planes(const uint8_t *src, size_t size, uint8_t *dst, unsigned workers, bool fast) {
+static size_t encode_planes(const uint8_t *src, size_t size, uint8_t *dst, unsigned workers, Effort effort) {
+    const bool fast = effort != Effort::Standard;
     if (!src || !dst || size < kMin || size > kMax || size % 16 || !workers) return 0;
     try {
         Counts counts{};
         std::vector<Region> rows;
-        if (!classify(src, size, rows, counts)) return 0;
+        if (!classify(src, size, rows, counts, fast)) return 0;
         std::vector<Chunk> chunks;
         std::unique_ptr<uint8_t[]> planes(new uint8_t[size]);
-        if (!arrange<true>(rows, counts, src, planes.get(), &chunks, workers)) return 0;
+        if (!arrange<true>(rows, counts, src, planes.get(), &chunks, workers, effort)) return 0;
         if (!parallel(chunks, workers, [&](Chunk &c) {
             c.encoded.reset(new uint8_t[c.length]);
             size_t stored = c.length;
@@ -314,11 +354,15 @@ static size_t encode_planes(const uint8_t *src, size_t size, uint8_t *dst, unsig
 }
 
 extern "C" size_t nop_planes_encode(const uint8_t *src, size_t size, uint8_t *dst, unsigned workers) {
-    return encode_planes(src, size, dst, workers, false);
+    return encode_planes(src, size, dst, workers, Effort::Standard);
 }
 
 extern "C" size_t nop_planes_quick(const uint8_t *src, size_t size, uint8_t *dst, unsigned workers) {
-    return encode_planes(src, size, dst, workers, true);
+    return encode_planes(src, size, dst, workers, Effort::Quick);
+}
+
+extern "C" size_t nop_planes_hybrid(const uint8_t *src, size_t size, uint8_t *dst, unsigned workers) {
+    return encode_planes(src, size, dst, workers, Effort::Hybrid);
 }
 
 extern "C" int nop_planes_decode(const uint8_t *src, size_t stored, uint8_t *dst, size_t size) {

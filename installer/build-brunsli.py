@@ -160,7 +160,8 @@ def build(output_dir: Path, zig: Path | None = None) -> Path:
         source_root = _extract_pinned_source(temp / "source", lock)
         scratch = temp / "objects"
         scratch.mkdir()
-        common_flags = ["-O2", "-DNDEBUG", *common_target]
+        optimization = ["-O3", "-flto=thin"] if not is_windows and system == "darwin" else ["-O2"]
+        common_flags = [*optimization, "-DNDEBUG", *common_target]
         # Remap headers as well as primary sources. On Windows the compiler
         # may use native or forward slashes when expanding a file macro.
         for path, replacement in ((ROOT, "."), (temp, "build")):
@@ -215,7 +216,7 @@ def build(output_dir: Path, zig: Path | None = None) -> Path:
                 "-Wl,-exported_symbol,_nop_lanes_encode,-exported_symbol,_nop_lanes_decode",
                 "-Wl,-exported_symbol,_nop_planes_encode,-exported_symbol,_nop_planes_decode",
                 "-Wl,-exported_symbol,_nop_planes_quick,-exported_symbol,_nop_lanes_quick",
-                "-Wl,-exported_symbol,_nop_lanes_hybrid",
+                "-Wl,-exported_symbol,_nop_lanes_hybrid,-exported_symbol,_nop_planes_hybrid",
                 "-Wl,-exported_symbol,_nop_font_decode,-exported_symbol,_nop_font_quick", "-llzma", "-lz",
                 "-o", str(decoder), str(bridge_object), str(strips_object), *map(str, objects),
             ], check=True)

@@ -74,6 +74,44 @@ class ResourcePlanes(unittest.TestCase):
 
     @unittest.skipUnless(hasattr(nop_repack._native, "encode_stream_fast"),
                          "fast native resource codec not built")
+    def test_quick_groups_related_string_pages_across_directories(self):
+        raw = bytearray(16 << 20)
+        struct.pack_into("<H", raw, 0, 32)
+        raw[2:4] = b"\xda\x27"
+        raw[12:16] = b"CmnD"
+        starts = [4096, 4 << 20, 8 << 20, 12 << 20]
+        struct.pack_into("<I", raw, 32, len(starts))
+        for i, (start, page) in enumerate(zip(starts, (32, 1, 4, 1))):
+            key = 128 + i * 16
+            raw[key:key+5] = b"%d/res" % i
+            struct.pack_into("<II", raw, 36 + i*8, key-32, start-32)
+            raw[start+2:start+4] = b"\xda\x27"
+            raw[start+12:start+16] = b"ResB"
+            end = starts[i+1] if i+1 < len(starts) else len(raw)
+            raw[start+16:end] = bytes((65, page)) * ((end-start-16)//2)
+        raw = bytes(raw)
+        native = nop_repack._native
+        fast = native.encode_stream_fast(raw, 4)
+        self.assertEqual(fast, native.encode_stream_fast(raw, 1))
+        self.assertEqual(struct.unpack_from("<5I", fast, 12),
+                         (0, starts[1], starts[3], starts[2], starts[0]))
+        self.assertEqual(native.decode_planes(fast, len(raw)), raw)
+        dense = native.encode_planes(raw, 4)
+        self.assertEqual(struct.unpack_from("<5I", dense, 12), (0, *starts))
+
+    @unittest.skipUnless(hasattr(nop_repack._native, "encode_stream_hybrid"),
+                         "hybrid native resource codec not built")
+    def test_hybrid_preserves_irregular_package_and_worker_limits(self):
+        hybrid = nop_repack._native.encode_stream_hybrid
+        self.assertIsNone(hybrid(self.raw, 0))
+        wire = hybrid(self.raw, 1)
+        self.assertEqual(wire[:4], b"NSI2")
+        self.assertEqual(wire, hybrid(self.raw, 8))
+        self.assertEqual(hashlib.sha256(codec.decode(wire, len(self.raw))).digest(),
+                         hashlib.sha256(self.raw).digest())
+
+    @unittest.skipUnless(hasattr(nop_repack._native, "encode_stream_fast"),
+                         "fast native resource codec not built")
     def test_record_splits_and_partial_last_lane_are_deterministic(self):
         # Place nonzero bytes across worker boundaries, including the last
         # partial job. Both physical order and plane order differ here.

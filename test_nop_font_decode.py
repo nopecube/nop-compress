@@ -77,6 +77,29 @@ class NativeFontSplit(unittest.TestCase):
         source[g + gs - 3] = 0xb0  # The last glyph has no successor.
         self.assertIsNone(fast(bytes(source), 2))
 
+        # Mix fixed and variable byte/word operands across decode ranges.
+        sequence = b"\x40\x02ab\x41\x01cd\xb0e\xb8fg" + b"\x01" * 17
+        program = (sequence * (n // len(sequence))).ljust(n, b"\x01")
+        for i in range(count):
+            at = g + i * len(glyph) + 14
+            source[at:at + n] = program
+        raw = bytes(source)
+        frame = fast(raw, 6)
+        decode = nop_repack._native.decode_font
+        self.assertEqual(decode(frame, len(raw)), raw)
+        # Keep all framing lengths and the total decoded length consistent
+        # while introducing extra demand for an absent count or operand.
+        header = list(struct.unpack_from("<30I", frame))
+        pos = 120 + sum(word & 0x3fffffff for word in header[3:21:2])
+        end = pos + (header[21] & 0x3fffffff)
+        ops = nop_font._decode_lane((header[20], 1 << 30, frame[pos:end]))
+        self.assertGreaterEqual(len(ops), 1 << 20)
+        for extra in (b"\x40", b"\xb0", b"\xb8"):
+            payload = zlib.compress(ops[:-1] + extra)
+            header[21] = (2 << 30) | len(payload)
+            bad = struct.pack("<30I", *header) + frame[120:pos] + payload + frame[end:]
+            self.assertIsNone(decode(bad, len(raw)))
+
     def test_quick_frame_reads_with_both_existing_readers(self):
         # Extra data beyond the tables also exercises the parallel threshold.
         raw = hinted_font() + bytes(800000)

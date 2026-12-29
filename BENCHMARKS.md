@@ -1,6 +1,68 @@
 # NOP Compress benchmarks
 
-[Hybrid on macOS](#hybrid-mode-on-macos) · [macOS CLI speed comparison](#macos-cli-speed-comparison) · [Source build comparison](#source-build-comparison) · [Source measurements (CSV)](docs/source-results.csv)
+[JPEG, ICU and TrueType](#jpeg-icu-and-truetype-on-macos) · [Hybrid on macOS](#hybrid-mode-on-macos) · [macOS CLI speed comparison](#macos-cli-speed-comparison) · [Source build comparison](#source-build-comparison) · [Source measurements (CSV)](docs/source-results.csv)
+
+## JPEG, ICU and TrueType on macOS
+
+On December 29, 2026, NOPECUBE LLC tested a new Hybrid encoder on the same 171 files. It saved **925,597 bytes** compared with the previous Hybrid build. Its folder archive was **62,501,412 bytes**. Maximum still saved another **9,078,984 bytes**. Hybrid took 3.1% longer than Fast to pack the folder. On the 27 real inputs it took 7.6% longer to pack and 1.5% longer to extract. Hybrid led Fast in both directions on the full set including the generated files.
+
+[1,065 trials](docs/density-trials.csv) · [Round totals](docs/density-rounds.csv) · [First Hybrid measurements](#hybrid-mode-on-macos)
+
+### Where Hybrid saved space
+
+| Input | Previous Hybrid (bytes) | Hybrid (bytes) | Saved (bytes) | Maximum (bytes) |
+|---|---:|---:|---:|---:|
+| JPEG | 15,574,397 | 15,489,422 | 84,975 | 12,300,343 |
+| ICU | 12,016,168 | 11,308,925 | 707,243 | 8,330,309 |
+| TrueType | 13,619,226 | 13,485,847 | 133,379 | 11,480,737 |
+
+- JPEG blocks use a short search for repeated byte patterns. Two of six images benefited. The other four stayed literal. The new path emits ordinary zlib records without decoding pixels.
+- ICU resources with similar UTF-16 text share a compression window. Hybrid spends more time on low bytes of strings. Fast uses a shorter search.
+- TrueType separates instructions from operands, adjusts the compression window by field and reconstructs independent instruction ranges in parallel. Fast and Hybrid share this change.
+
+### Single folder
+
+The folder contained 171 files in 28 directories, totaling 105,234,120 bytes. Hybrid beat Fast on packing time in 14 of 51 rounds and on extraction time in 26 of 51. Against TAR + Zstandard -3 the counts were 24 and 49, respectively. Hybrid had a lower median packing time despite winning fewer than half the paired rounds. The order can change with system load.
+
+| Configuration | Rounds | Bytes | Pack (s) | Extract (s) | Test (s) |
+|---|---:|---:|---:|---:|---:|
+| NOP Hybrid | 51 | 62,501,412 | 0.1228 | **0.1244** | **0.1359** |
+| Previous Hybrid | 3 | 63,427,009 | 0.1274 | 0.1285 | 0.1592 |
+| NOP Fast | 51 | 64,599,958 | **0.1191** | 0.1249 | 0.1371 |
+| NOP Maximum | 3 | **53,422,428** | 3.1371 | 0.9781 | 0.8496 |
+| TAR + Zstandard -3 | 51 | 67,205,024 | 0.1275 | 0.1527 | 0.1423 |
+
+### Real inputs packed individually
+
+We archived the same files as 27 inputs. Hybrid beat Fast on packing time in 2 of 9 rounds and on extraction time in 3 of 9. Against TAR + Zstandard -3 the counts were 9 and 9, respectively. By individual median, Hybrid beat TAR + Zstandard -3 on size for 18 inputs, packing time for 22 and extraction time for 24.
+
+| Configuration | Rounds | Bytes | Pack (s) | Extract (s) | Test (s) |
+|---|---:|---:|---:|---:|---:|
+| NOP Hybrid | 9 | 62,499,811 | 0.4117 | 0.3660 | 1.5023 |
+| Previous Hybrid | 3 | 63,425,408 | 0.3916 | 0.3814 | 1.6261 |
+| NOP Fast | 9 | 64,598,357 | **0.3826** | **0.3604** | 1.5176 |
+| NOP Maximum | 3 | **53,422,875** | 6.6938 | 1.6417 | 2.6950 |
+| TAR + Zstandard -3 | 9 | 67,189,136 | 0.4400 | 0.4363 | **0.6143** |
+
+### Complete set including 40,000 small files
+
+Adding a generated CSV directory brought the set to 28 inputs, 40,171 files and 105,699,720 bytes. Hybrid beat Fast on packing time in 2 of 3 rounds and on extraction time in 3 of 3. Against TAR + Zstandard -3 the counts were 3 and 3, respectively.
+
+| Configuration | Rounds | Bytes | Pack (s) | Extract (s) | Test (s) |
+|---|---:|---:|---:|---:|---:|
+| NOP Hybrid | 3 | 62,509,340 | **1.1766** | **2.0123** | 1.7738 |
+| Previous Hybrid | 3 | 63,434,937 | 1.3043 | 2.1880 | 1.7787 |
+| NOP Fast | 3 | 64,622,797 | 1.1894 | 2.2683 | 1.6509 |
+| NOP Maximum | 3 | **53,432,404** | 7.7551 | 3.6403 | 2.8497 |
+| TAR + Zstandard -3 | 3 | 67,436,369 | 2.0455 | 4.1905 | **0.8226** |
+
+### How we tested the encoder changes
+
+- The test machine was an Apple M4 with 10 CPU cores, 16 GiB of memory and macOS 27.2. We ran local CLI builds with optional native codecs, the macOS launcher and embedded CPython 3.12. The public source includes the core and CLI. The native desktop launcher has additional optimizations. Its times and sizes may differ from the Python CLI. Current Store and GitHub downloads are unchanged.
+- We ran `nop c INPUT -o ARCHIVE -m hybrid --no-progress` and substituted `fast` and `max` for the other modes. The reference piped USTAR into `zstd -3 -T0`. Each time includes process startup through exit. Testing measures archive verification separately from extraction. Hardware load and storage activity can affect these results.
+- We rotated all five configurations across three complete rounds, then ran another 48 folder rounds and six rounds of real inputs with the new Fast, Hybrid and TAR + Zstandard -3. Each column shows the median of round totals. The 27-input series excludes case 21, the generated CSV directory. Its first three rounds reuse the corresponding trials from the full set.
+- We checked the source inventories, binaries, archive hashes, directory sets, paths, file sizes and SHA-256 digests. All **632,832 restored-file comparisons** matched across 1,065 archives. This count includes repeated checks. It counts each extraction only once.
+- The CSV files use `prior-hybrid` for the earlier build, `candidate-fast`, `candidate-hybrid` and `candidate-max` for the new build, and `tar-zstd3` for the reference. Raw times are in nanoseconds.
 
 ## Hybrid mode on macOS
 

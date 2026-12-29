@@ -62,13 +62,13 @@ Copyright © NOPECUBE LLC. The GPL-covered materials come without any warranty, 
 
 ## Compression and speed
 
-Try **Hybrid** in the current source with `python3 nop.py c Project -m hybrid -o Project.nop`. It applies a deeper search to selected compressible data and keeps faster paths for other files. Choose **Maximum** for the smallest measured totals.
+Try **Hybrid** from source with `python3 nop.py c Project -m hybrid -o Project.nop`. With the [optional native codecs](BUILD.md#optional-native-acceleration), Hybrid now looks for repetitions in JPEG streams, groups related ICU text and adapts its settings to TrueType fields.
 
-For **27 real inputs**, Hybrid used 63,425,408 bytes, 0.3809 s to pack and 0.3490 s to extract. TAR + Zstandard -3 used 67,189,136 bytes, 0.4160 s to pack and 0.4114 s to extract. Maximum used 53,422,875 bytes. Every restored file matched its original SHA-256 hash.
+On our **171-file folder**, the new Hybrid build used **62,501,412 bytes**, down from 63,427,009. It took 0.1228 s to pack and 0.1244 s to extract. Fast took 0.1191 s and 0.1249 s. Maximum made the smallest archive at 53,422,428 bytes.
 
-The Hybrid and TAR + Zstandard -3 figures are medians of nine rounds on one Mac with the native NOP launcher. The source CLI uses a different startup path. Existing downloads have their own results below.
+Times are medians of 51 rounds on one Mac with the native launcher. All file hashes matched. The Python CLI and published downloads may give different results.
 
-[Hybrid benchmarks and method](BENCHMARKS.md#hybrid-mode-on-macos) · [Round totals](docs/hybrid-rounds.csv) · [Earlier speed comparison](BENCHMARKS.md#macos-cli-speed-comparison) · [Five alternatives](BENCHMARKS.md#source-build-comparison)
+[See all three workloads and methods](BENCHMARKS.md#jpeg-icu-and-truetype-on-macos) · [Round totals](docs/density-rounds.csv) · [Earlier Hybrid results](BENCHMARKS.md#hybrid-mode-on-macos) · [Five alternatives](BENCHMARKS.md#source-build-comparison)
 
 ## NOP 1.8.7 downloads and benchmarks
 

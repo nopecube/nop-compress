@@ -7,6 +7,23 @@ from libc.stdint cimport uint8_t
 from libc.stddef cimport size_t
 from libcpp.vector cimport vector
 
+cdef extern from "nop_jpeg_fast.h" nogil:
+    size_t nop_jpeg_fast_deflate(const uint8_t*, size_t, uint8_t*) noexcept
+
+
+def encode_jpeg_runs(bytes data):
+    """Try a bounded zlib block for repeated bytes inside a JPEG scan."""
+    cdef size_t size = len(data), stored
+    if not size or size > (1 << 20):
+        return None
+    cdef bytes out = PyBytes_FromStringAndSize(NULL, size)
+    cdef uint8_t* dst = <uint8_t*><char*>out
+    cdef const uint8_t* src = data
+    with nogil:
+        stored = nop_jpeg_fast_deflate(src, size, dst)
+    return out[:stored] if 0 < stored < size else None
+
+
 cdef extern from "nop_brunsli_bridge.h" nogil:
     int nr_encode_auto(const uint8_t* data, size_t size, size_t max_output, unsigned workers,
                   uint8_t** output, size_t* output_size) noexcept
@@ -220,6 +237,7 @@ def decode_font(bytes data, size_t size):
 cdef extern from "nop_icu_planes.h" nogil:
     size_t nop_planes_encode(const uint8_t*, size_t, uint8_t*, unsigned) noexcept
     size_t nop_planes_quick(const uint8_t*, size_t, uint8_t*, unsigned) noexcept
+    size_t nop_planes_hybrid(const uint8_t*, size_t, uint8_t*, unsigned) noexcept
     int nop_planes_decode(const uint8_t*, size_t, uint8_t*, size_t) noexcept
 
 
@@ -242,6 +260,8 @@ cdef object _speed_stream(bytes data, unsigned workers, bint hybrid):
     with nogil:
         if size <= (8 << 20):
             stored = nop_lanes_hybrid(src, size, dst) if hybrid else nop_lanes_quick(src, size, dst)
+        elif hybrid:
+            stored = nop_planes_hybrid(src, size, dst, workers)
         else:
             stored = nop_planes_quick(src, size, dst, workers)
     return out[:stored] if stored else None

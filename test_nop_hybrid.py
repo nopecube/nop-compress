@@ -43,6 +43,25 @@ class Hybrid(unittest.TestCase):
         archive.unpack(target, self.root / "out")
         self.assertEqual(self.digest(self.source), self.digest(self.root / "out"))
 
+    @unittest.skipUnless(hasattr(nop_repack._native, "encode_jpeg_runs"),
+                         "requires the optional native JPEG block encoder")
+    def test_jpeg_runs_use_standard_blocks_and_keep_entropy_bytes(self):
+        rng = random.Random(9928)
+        data = (b"\xff\xd8\xff" + rng.randbytes((1 << 20) - 3) +
+                rng.randbytes(9000) + b"\xff\x00\x05\xaa" * 50000 + b"\xff\xd9")
+        (self.source / "scan.jpg").write_bytes(data)
+        sizes = []
+        for mode in ("fast", "hybrid"):
+            archive_path = self.root / (mode + ".nop")
+            archive.pack(self.source, archive_path, mode, workers=1)
+            sizes.append(archive_path.stat().st_size)
+            with patch.object(nop_repack, "_native", None):
+                stats = archive.verify(archive_path, stats=True)
+                self.assertEqual(nop_codec.DEFLATE in stats["blocks"], mode == "hybrid")
+                archive.unpack(archive_path, self.root / mode)
+            self.assertEqual(self.digest(self.root / mode), self.digest(self.source))
+        self.assertLess(sizes[1], sizes[0] - 150000)
+
     def test_dense_group_and_compatible_roundtrip(self):
         for i in range(180):
             (self.source / f"part-{i:04d}").write_bytes(f"id,{i},shared-value\n".encode())

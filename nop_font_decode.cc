@@ -81,7 +81,22 @@ bool decode(const Lane& lane) {
   if (result != BROTLI_DECODER_RESULT_SUCCESS || in || out) return false;
   if (lane.method == 3) {
     uint8_t prev = 0;
-    for (size_t i = 0; i < lane.size; ++i) lane.data[i] = (prev ^= lane.data[i]);
+    size_t i = 0;
+#if defined(__BYTE_ORDER__) && __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__
+    // Inclusive prefix XOR over eight consecutive bytes, carrying the
+    // last decoded byte into the next word. No alignment assumption.
+    for (; i + 8 <= lane.size; i += 8) {
+      uint64_t word;
+      std::memcpy(&word, lane.data + i, 8);
+      word ^= word << 8;
+      word ^= word << 16;
+      word ^= word << 32;
+      word ^= prev * UINT64_C(0x0101010101010101);
+      std::memcpy(lane.data + i, &word, 8);
+      prev = static_cast<uint8_t>(word >> 56);
+    }
+#endif
+    for (; i < lane.size; ++i) lane.data[i] = (prev ^= lane.data[i]);
   }
   return true;
 }
@@ -119,10 +134,11 @@ void encode_worker(void* ctx, size_t) {
     auto& output = jobs.packed[i];
     if (input.empty()) continue;
     size_t stored = jobs.stored[i];
-    // Keep the largest instruction streams on the shortest search. The
-    // independent outline and metadata streams can use the next level.
-    const int quality = (i == 9 || i == 11) ? 0 : 1;
-    if (!BrotliEncoderCompress(quality, 20, BROTLI_MODE_GENERIC, input.size(), input.data(),
+    // Keep opcodes on the shortest search. Use a stronger local search
+    // for compact font tables and independent operand streams.
+    const int quality = i == 9 ? 0 : (i == 0 || i == 2 || i == 4) ? 2 : 1;
+    const int window = (i == 0 || i == 1 || i == 13) ? 16 : 20;
+    if (!BrotliEncoderCompress(quality, window, BROTLI_MODE_GENERIC, input.size(), input.data(),
                                &stored, output.get()) || !stored || stored > jobs.stored[i]) {
       jobs.ok.store(false, std::memory_order_relaxed);
       return;
@@ -205,7 +221,8 @@ bool split_hints(const Bytes& hints, Bytes* fields) {
   // Every instruction consumes at least one byte. Write opcodes directly
   // into their bounded destination and trim the unused tail once.
   fields[9].resize(hints.size());
-  fields[11].reserve(hints.size());
+  fields[11].resize(hints.size());
+  size_t values = 0;
   fields[10].reserve(hints.size() / 32);
   size_t pos = 0, ops = 0;
   while (pos < hints.size()) {
@@ -229,16 +246,12 @@ bool split_hints(const Bytes& hints, Bytes* fields) {
       }
     } else {
       if (n > hints.size() - pos) return false;
-      // Fixed PUSHB runs are at most eight bytes. Keep them in the hot
-      // loop and use the vector range operation only for variable runs.
-      if (op == 64) {
-        append(fields[11], hints.data() + pos, n);
-        pos += n;
-      } else {
-        for (size_t j = 0; j < n; ++j) fields[11].push_back(hints[pos++]);
-      }
+      std::memcpy(fields[11].data() + values, hints.data() + pos, n);
+      pos += n;
+      values += n;
     }
   }
+  fields[11].resize(values);
   fields[9].resize(ops);
   return true;
 }
@@ -255,11 +268,11 @@ void transpose(Bytes& bytes, size_t width) {
 // Reconstruct the single continuous instruction stream, including original
 // count bytes and the two byte planes of every big-endian word operand.
 bool join_hints(const Lane* fields, uint8_t* out) {
-  const Lane& ops = fields[9];
-  const Lane& counts = fields[10];
-  const Lane& values = fields[11];
-  const Lane& hi = fields[12];
-  const Lane& lo = fields[13];
+  const Lane& ops = fields[0];
+  const Lane& counts = fields[1];
+  const Lane& values = fields[2];
+  const Lane& hi = fields[3];
+  const Lane& lo = fields[4];
   if (hi.size != lo.size) return false;
   // Each output byte consumes one input byte, so sum(fields[9:]) is exact.
   size_t ci = 0, vi = 0, wi = 0;
@@ -290,6 +303,79 @@ bool join_hints(const Lane* fields, uint8_t* out) {
     }
   }
   return ci == counts.size && vi == values.size && wi == hi.size;
+}
+
+struct HintRange {
+  std::array<Lane, 5> part{};
+  uint8_t* dst = nullptr;
+  bool ok = false;
+};
+
+// The byte counts for variable-length pushes follow opcode order. Assign
+// them first, then compute independent operand and output intervals.
+void operand_sizes(void* context, size_t index) {
+  auto* lanes = static_cast<HintRange*>(context)[index].part.data();
+  const Lane& ops = lanes[0];
+  const Lane& counts = lanes[1];
+  size_t ci = 0, values = 0, words = 0;
+  for (size_t i = 0; i < ops.size; ++i) {
+    unsigned op = ops.data[i];
+    if ((op >> 1) == 32) {
+      const unsigned n = counts.data[ci++];
+      if (op == 64) values += n;
+      else words += n;
+    } else {
+      const unsigned n = (op & 7) + 1;
+      values += (op >> 3) == 22 ? n : 0;
+      words += (op >> 3) == 23 ? n : 0;
+    }
+  }
+  lanes[2].size = values;
+  lanes[3].size = lanes[4].size = words;
+}
+
+void restore_range(void* context, size_t index) {
+  auto& item = static_cast<HintRange*>(context)[index];
+  item.ok = join_hints(item.part.data(), item.dst);
+}
+
+bool restore_hints(const Lane* fields, uint8_t* out) {
+  if (fields[0].size < (1u << 20)) return join_hints(fields, out);
+  std::array<HintRange, 6> ranges;
+  size_t count = 0;
+  for (size_t i = 0; i < ranges.size(); ++i) {
+    auto& part = ranges[i].part;
+    const size_t start = fields[0].size * i / ranges.size();
+    const size_t end = fields[0].size * (i + 1) / ranges.size();
+    part[0].data = fields[0].data + start;
+    part[0].size = end - start;
+    size_t pushes = 0;
+    for (size_t j = start; j < end; ++j)
+      pushes += (fields[0].data[j] >> 1) == 32;
+    if (pushes > fields[1].size - count) return false;
+    part[1].data = fields[1].data + count;
+    part[1].size = pushes;
+    count += pushes;
+  }
+  if (count != fields[1].size) return false;
+  dispatch_apply_f(ranges.size(), DISPATCH_APPLY_AUTO, ranges.data(), operand_sizes);
+  // Validate every slice before launching a writer. Each output byte
+  // consumes exactly one byte from its corresponding input range.
+  size_t used[5] = {};
+  for (auto& range : ranges) {
+    range.dst = out;
+    for (size_t j = 0; j < range.part.size(); ++j) {
+      auto& part = range.part[j];
+      if (part.size > fields[j].size - used[j]) return false;
+      part.data = fields[j].data + used[j];
+      used[j] += part.size;
+      out += part.size;
+    }
+  }
+  for (size_t j = 0; j < 5; ++j) if (used[j] != fields[j].size) return false;
+  dispatch_apply_f(ranges.size(), DISPATCH_APPLY_AUTO, ranges.data(), restore_range);
+  for (auto& range : ranges) if (!range.ok) return false;
+  return true;
 }
 
 bool glyphs(const Layout& font, Lane* fields, Lane hints, uint8_t* glyph, size_t gs) {
@@ -427,6 +513,7 @@ struct SplitGroups {
   std::array<std::array<Bytes, kLanes>, 6> part;
   std::array<bool, 6> ok{};
   std::array<size_t, 7> bounds{};
+  Bytes* fields = nullptr;
 };
 
 void split_group(void* context, size_t i) try {
@@ -436,6 +523,23 @@ void split_group(void* context, size_t i) try {
                              groups.bounds[i + 1], groups.part[i].data());
 } catch (...) {
   // Leave this group invalid. Exceptions must not cross the dispatch callback.
+}
+
+// Merge disjoint channels concurrently, preserving the original glyph
+// order inside each channel regardless of the dispatch order.
+void merge_group(void* context, size_t worker) try {
+  auto& groups = *static_cast<SplitGroups*>(context);
+  for (size_t lane = worker + 1; lane < kLanes; lane += groups.count) {
+    size_t total = 0;
+    for (size_t i = 0; i < groups.count; ++i) total += groups.part[i][lane].size();
+    groups.fields[lane].reserve(total);
+    for (size_t i = 0; i < groups.count; ++i) {
+      const auto& part = groups.part[i][lane];
+      if (!part.empty()) append(groups.fields[lane], part.data(), part.size());
+    }
+  }
+} catch (...) {
+  static_cast<SplitGroups*>(context)->ok[worker] = false;
 }
 
 bool split_all(const uint8_t* data, size_t size, size_t start, size_t length,
@@ -469,15 +573,10 @@ bool split_all(const uint8_t* data, size_t size, size_t start, size_t length,
     complete = std::all_of(groups.ok.begin(), groups.ok.begin() + groups.count,
                            [](bool ok) { return ok; });
     if (complete) {
-      for (unsigned lane = 1; lane < kLanes; ++lane) {
-        size_t total = 0;
-        for (size_t i = 0; i < groups.count; ++i) total += groups.part[i][lane].size();
-        fields[lane].reserve(total);
-        for (size_t i = 0; i < groups.count; ++i) {
-          const auto& part = groups.part[i][lane];
-          if (!part.empty()) append(fields[lane], part.data(), part.size());
-        }
-      }
+      groups.fields = fields;
+      dispatch_apply_f(groups.count, DISPATCH_APPLY_AUTO, &groups, merge_group);
+      if (!std::all_of(groups.ok.begin(), groups.ok.begin() + groups.count,
+                       [](bool ok) { return ok; })) return false;
     }
   }
   if (!complete && !split_range(glyf, font, 0, font.count, fields)) return false;
@@ -532,7 +631,16 @@ extern "C" size_t nop_font_quick(const uint8_t* data, size_t size, uint8_t* dst,
     }
     use_xor = b > a + a / 32;
     if (use_xor) {
-      for (size_t i = values.size() - 1; i; --i) values[i] ^= values[i - 1];
+      size_t i = values.size();
+      while (i > 8) {
+        i -= 8;
+        uint64_t current, previous;
+        std::memcpy(&current, values.data() + i, 8);
+        std::memcpy(&previous, values.data() + i - 1, 8);
+        current ^= previous;
+        std::memcpy(values.data() + i, &current, 8);
+      }
+      while (--i) values[i] ^= values[i - 1];
     }
   }
   size_t raw = 0;
@@ -611,6 +719,6 @@ extern "C" int nop_font_decode(const uint8_t* data, size_t stored, uint8_t* dst,
   if (!layout(dst, expected, start, length, font)) return 0;
 
   Buffer hints(static_cast<uint8_t*>(std::malloc(std::max<size_t>(1, hint_size))), std::free);
-  if (!hints || !join_hints(fields, hints.get())) return 0;
+  if (!hints || !restore_hints(fields + 9, hints.get())) return 0;
   return glyphs(font, fields, {nullptr, hints.get(), 0, hint_size, 0}, dst + start, length);
 }
