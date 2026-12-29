@@ -1,10 +1,57 @@
 # NOP Compress benchmarks
 
-**[1.8.16 source changes](CHANGELOG.md)** · [Current Hybrid comparison](#hybrid-reader-comparison) · [GitHub 1.8.7 package measurements](#nop-187-release-measurements) · [Downloads](README.md#downloads)
+**[1.8.16 release notes](CHANGELOG.md)** · [Release package checks](#release-package-checks) · [Hybrid development comparison](#hybrid-reader-comparison) · [GitHub 1.8.7 package measurements](#nop-187-release-measurements) · [Downloads](README.md#downloads)
 
-The current source measurements use the development CLI on one Mac. The 1.8.7 tables cover an earlier release. The Microsoft Store app for Windows has its own distribution. Compare configurations run on the same inputs in the same series.
+The tables separate the 1.8.16 GitHub downloads, the development CLI on one Mac and earlier 1.8.7 measurements. The Microsoft Store app has its own distribution. Compare configurations run on the same inputs in the same series.
 
 **Earlier source tests** · [Hybrid decoding](#hybrid-decode-comparison) · [Hybrid timing](#hybrid-timing-comparison) · [Hybrid JPEG and ICU](#hybrid-jpeg-and-icu-comparison) · [Hybrid pipeline](#hybrid-pipeline-comparison) · [Hybrid prediction](#hybrid-prediction-comparison) · [Hybrid entropy](#hybrid-entropy-comparison) · [Hybrid DCT](#hybrid-dct-comparison) · [Hybrid transforms](#hybrid-lossless-transforms) · [Hybrid resources](#hybrid-resource-comparison) · [Hybrid codecs](#hybrid-codec-comparison) · [Mixed data](#hybrid-on-mixed-data) · [Hybrid streams](#hybrid-stream-comparison) · [JPEG, ICU and TrueType](#jpeg-icu-and-truetype-on-macos) · [Hybrid on macOS](#hybrid-mode-on-macos) · [macOS CLI speed comparison](#macos-cli-speed-comparison) · [Source build comparison](#source-build-comparison) · [Source measurements (CSV)](docs/source-results.csv)
+
+## Release package checks
+
+On December 29, 2026 UTC, NOPECUBE LLC tested [1.8.16 GitHub packages](README.md#downloads) with Hybrid. These measurements include starting the CLI for each operation. The development benchmarks below used a different workload and command sequence.
+
+### Hybrid on 26 web files
+
+We packed the same 4,269,375 bytes three times per package, tested each archive, extracted it to a fresh folder and compared the paths, file sizes and SHA-256 digests. Times are medians in milliseconds. Each archive was 3,994,163 bytes. The 78 checks in each row represent 26 files extracted three times.
+
+| Environment | Pack | Test | Extract | Matching files |
+| --- | ---: | ---: | ---: | ---: |
+| macOS 27.2 · Apple M4 | 185.40 | 74.43 | 125.42 | 78/78 |
+| Windows 11 · x64 · Portable ZIP | 347.14 | 204.86 | 210.07 | 78/78 |
+| Windows 11 · x64 · Setup installation | 452.23 | 215.57 | 237.96 | 78/78 |
+| Ubuntu 24.04 · ARM64 VM | 231.23 | 128.00 | 186.20 | 78/78 |
+| Ubuntu 24.04 · x86-64 via Rosetta | 612.82 | 557.00 | 437.51 | 78/78 |
+
+The Windows rows cover the portable and installed copies of the same CLI. The Mac and Linux figures come from separate three-run measurements after the initial package checks. Both Linux packages ran in an Ubuntu 24.04 ARM64 virtual machine with five virtual CPUs and 5 GiB of RAM. Rosetta translated the x86-64 CLI in that guest. Its times describe emulation. The host and guest shared resources, so the timings cannot rank hardware platforms.
+
+### Reading and repacking the same folder
+
+The test started from a 56,892,345-byte Mac archive containing 171 files. Each CLI tested it, extracted it and compared the output with a file manifest from the original input. We then repacked those files with `-m hybrid --verify`, tested and extracted the new archive, checked all the files again and verified that the inputs stayed unchanged.
+
+| Environment | Original files matched | Repacked bytes | Repacked files matched |
+| --- | ---: | ---: | ---: |
+| macOS 27.2 · Apple M4 | 171/171 | 56,889,802 | 171/171 |
+| Windows 11 · x64 | 171/171 | 61,406,476 | 171/171 |
+| Ubuntu 24.04 · ARM64 VM | 171/171 | 61,406,476 | 171/171 |
+| Ubuntu 24.04 · x86-64 via Rosetta | 171/171 | 61,406,476 | 171/171 |
+
+The Windows CLI and both Linux CLIs produced archives with the same SHA-256 digest. We also tested and extracted each Linux archive with the signed Mac CLI. Both runs matched the original 171-file SHA-256 manifest.
+
+The same files can produce different archive sizes depending on the launcher, platform and command options. On the Mac, creating with `-m hybrid --no-progress` and testing separately reproduced the reference archive byte for byte. Using `--verify` during creation yielded the smaller Mac archive above. Both restored every file.
+
+### Windows release validation
+
+On Windows 11 x64, we selected Hybrid in both the installed desktop app and the portable copy. Both CLIs restored the same 26 files three times, passing all 156 file comparisons. Uninstalling the test installation left the test document intact, removed its application files and preserved the existing NOP executables and registry entries we checked. The test suite passed 321 tests, skipped 144 and reported no failures or errors.
+
+We checked four Windows signatures against the expected self-signed certificate. This check establishes no public chain of trust. Separately, the Windows SDK verified unpacking the 1.8.16.0 MSIX package with 192 payload files. See the [Microsoft Store](https://apps.microsoft.com/detail/9N37T48KN454) for current availability.
+
+### macOS release validation
+
+The Apple silicon app targets macOS 26 or later. We ran it on macOS 27.2. We checked the Developer ID signatures and timestamps on 113 Mach-O components, Apple's notarization ticket and Gatekeeper acceptance after unpacking the ZIP. The desktop quick actions restored all 29 test files. We also selected Hybrid in the compiled Qt interface and verified the three restored files by SHA-256.
+
+In a separate run, the packaged CLI created 27 archives from the 171 real files, totaling 56,890,744 bytes. A 28th input added 40,000 generated CSV files, bringing the total to 56,900,273 bytes. We compared the paths, sizes, SHA-256 digests and directories after each extraction. All 40,171 files matched. The 27-input result is a subset of that run.
+
+The Mac CLI rejected a modified archive, a truncated archive and a copy with both types of damage. It left no extraction destination in any of the three cases. Separate ZIP, JAR, TAR, TAR.GZ, TAR.BZ2, TAR.XZ and 7z tests each restored three files with matching digests.
 
 ## Hybrid reader comparison
 
@@ -40,7 +87,7 @@ For large ICU data files, the macOS reader can start restoring a range once both
 
 For eligible TrueType fonts, Hybrid samples adjacent operands and gives one packet a deeper match search. It starts work on the low bytes of two-byte operands early and splits large flag streams in a 2 to 3 ratio. No new archive fields are required.
 
-The `NJD4` and `NJP1` JPEG frames and ICU `NSI2` layout 3 require version 1.8.13 or later with the relevant native codecs. Earlier frame types remain readable. Use `--compatible` to share unencrypted archives with older installations. The Microsoft Store app and GitHub 1.8.7 downloads are unchanged.
+The `NJD4` and `NJP1` JPEG frames and ICU `NSI2` layout 3 require version 1.8.13 or later with the relevant native codecs. Earlier frame types remain readable. Use `--compatible` to share unencrypted archives with older installations.
 
 ### JPEG frame choices and measured changes
 
@@ -292,7 +339,7 @@ The ICU reader sorts large offset indexes in two passes. It can restore four ran
 
 On macOS the Hybrid encoder also samples wide record columns and increases the match table for those with a small alphabet. It limits this work to eight concurrent jobs. The line reader can copy short suffixes a word at a time when both buffers have space. These changes keep the existing archive formats.
 
-The `NJD4` and `NJP1` JPEG frames and ICU `NSI2` layout 3 require version 1.8.13 or later with the relevant native codecs. Earlier frame types remain readable. Use `--compatible` to share unencrypted archives with older installations. The Microsoft Store app and GitHub 1.8.7 downloads are unchanged.
+The `NJD4` and `NJP1` JPEG frames and ICU `NSI2` layout 3 require version 1.8.13 or later with the relevant native codecs. Earlier frame types remain readable. Use `--compatible` to share unencrypted archives with older installations.
 
 ### JPEG frame choices and measured changes
 
@@ -540,7 +587,7 @@ The JPEG entropy encoder checks space once per block and fits sparse probability
 
 For ICU resource tables, Hybrid groups larger string pools together and counts four sections independently while preserving the original order within each group of low bytes. The decoder schedules large compressed streams earlier. For TrueType fonts, Hybrid chooses the number of instruction tables in smaller steps and spends more compression effort on selected short streams.
 
-The `NJD4` and `NJP1` JPEG frames and ICU `NSI2` layout 3 require version 1.8.13 or later with the relevant native codecs. Earlier frame types remain readable. Use `--compatible` to share unencrypted archives with older installations. The Microsoft Store app and GitHub 1.8.7 downloads are unchanged.
+The `NJD4` and `NJP1` JPEG frames and ICU `NSI2` layout 3 require version 1.8.13 or later with the relevant native codecs. Earlier frame types remain readable. Use `--compatible` to share unencrypted archives with older installations.
 
 ### JPEG frame choices and measured changes
 
@@ -761,7 +808,7 @@ For baseline JPEGs, six workers can share one set of probability tables. Hybrid 
 
 For ICU resource tables, Hybrid groups low bytes by their matching high byte. Selected regions store differences between successive low bytes. The reader reverses the differences in parallel with other decompression work. The stored layout identifies when the extra step is required.
 
-The new `NJD4` and `NJP1` JPEG frames and ICU `NSI2` layout 3 require the 1.8.13 reader with the relevant native codecs. Earlier frame types remain readable. Use `--compatible` to share unencrypted archives with older installations. The Microsoft Store app and GitHub 1.8.7 downloads are unchanged.
+The new `NJD4` and `NJP1` JPEG frames and ICU `NSI2` layout 3 require the 1.8.13 reader with the relevant native codecs. Earlier frame types remain readable. Use `--compatible` to share unencrypted archives with older installations.
 
 ### JPEG frame choices and measured changes
 
@@ -992,7 +1039,7 @@ On macOS, the ICU reader starts reconstructing each range as soon as its low and
 
 For TrueType, Hybrid uses the preceding three bytes to select a probability model for instruction opcodes and eligible high bytes of PUSH words. The JPEG encoder rounds symbol frequencies individually and adjusts the largest frequency so that every observed symbol retains a slot. For eligible Mach-O files, Hybrid groups corresponding portions of related slices into eight independently decodable packets.
 
-Three-byte TrueType contexts and paired Mach-O packets require the 1.8.12 reader with the corresponding codecs. The ICU and JPEG layouts are unchanged from 1.8.11. Use `--compatible` when sharing unencrypted archives with older installations. The Microsoft Store app and the GitHub 1.8.7 downloads are unchanged.
+Three-byte TrueType contexts and paired Mach-O packets require the 1.8.12 reader with the corresponding codecs. The ICU and JPEG layouts are unchanged from 1.8.11. Use `--compatible` when sharing unencrypted archives with older installations.
 
 ### JPEG frame choices and measured changes
 
@@ -1197,7 +1244,7 @@ For eligible baseline JPEGs, Hybrid uses the first horizontal AC coefficient of 
 
 For ICU data, Hybrid groups short dictionary tables by byte value, schedules expensive converter jobs earlier and tunes the search window for mixed high bytes. The macOS launcher can use up to ten workers for ICU and eight for TrueType in Hybrid mode. For fonts with long instruction sequences the encoder compares a sample of opcodes against Brotli. It can code six independent packets using four rANS states each and select the probability table from the preceding one or two instructions. PUSH operands remain separate.
 
-The `NJD3` JPEG format and context-coded TrueType opcodes require the 1.8.11 reader with the relevant codecs. The reader also accepts `NJD1` and `NJD2`. Use `--compatible` when sharing unencrypted archives with older installations. The Microsoft Store app and the GitHub 1.8.7 downloads are unchanged.
+The `NJD3` JPEG format and context-coded TrueType opcodes require the 1.8.11 reader with the relevant codecs. The reader also accepts `NJD1` and `NJD2`. Use `--compatible` when sharing unencrypted archives with older installations.
 
 ### JPEG frame choices and measured changes
 
@@ -1400,7 +1447,7 @@ For eligible baseline JPEGs, Hybrid divides the scan into six packets. Packet bo
 
 For ICU data, Hybrid rearranges converter resources within the existing `NSI2` layout. For eligible TrueType fonts, it can split long instruction and operand channels into six independent Brotli streams each. If the encoder uses XOR differences for the operands, the predictor restarts at each boundary.
 
-The `NJD2` JPEG format and the new six-part TrueType layout require the 1.8.10 reader with the relevant codecs. The reader also accepts `NJD1`. Use `--compatible` when sharing unencrypted archives with older installations. The Microsoft Store app and the GitHub 1.8.7 downloads are unchanged.
+The `NJD2` JPEG format and the new six-part TrueType layout require the 1.8.10 reader with the relevant codecs. The reader also accepts `NJD1`. Use `--compatible` when sharing unencrypted archives with older installations.
 
 ### JPEG frame choices and measured changes
 
@@ -1572,7 +1619,7 @@ Hybrid can now recode the entropy stream of eligible single-scan baseline JPEGs 
 
 A short repetition probe allows Hybrid to compare a periodic scan with the block encoder. It also keeps potential duplicates in the block dictionary within a directory batch. Hybrid can still use ordinary blocks, including the `NJE1` byte-stuffing transform introduced in 1.8.8. The input format and encoder selection determine which representation is stored.
 
-The new `NJD1` JPEG frames require the 1.8.9 reader and its native codec. Use `--compatible` to avoid these frames when sharing unencrypted archives with older versions. The Microsoft Store app and the 1.8.7 downloads on GitHub are unchanged.
+The new `NJD1` JPEG frames require the 1.8.9 reader and its native codec. Use `--compatible` to avoid these frames when sharing unencrypted archives with older versions.
 
 ### Where the encoder was used
 
@@ -1693,7 +1740,7 @@ On December 29, 2026, NOPECUBE LLC tested the **1.8.8 development build** agains
 - For **ICU** data, Hybrid can group low bytes by the corresponding high byte. Keeping the high bytes in order lets the decoder reverse the grouping. For certain byte tables, Hybrid splits each region in half and stores the halves in separate streams.
 - For **TrueType** fonts, Hybrid records differences within selected columns and groups coordinate bytes using the glyph flags. The reader reconstructs the original font tables.
 
-Archives that use these encodings require a NOP 1.8.8 reader with the necessary codecs. Add `--compatible` when packing to avoid the new encodings. The Microsoft Store app and GitHub 1.8.7 downloads are unchanged.
+Archives that use these encodings require a NOP 1.8.8 reader with the necessary codecs. Add `--compatible` when packing to avoid the new encodings.
 
 ### How much each transform saved
 
@@ -1889,7 +1936,7 @@ We repeated the main measurements after an initial run under heavy load and a sc
 | Additional folder rounds | 10.72 | 10.18 |
 | Additional real inputs | 10.18 | 7.23 |
 
-- The test machine was an Apple M4 with 10 CPU cores, 16 GiB of memory and macOS 27.2. We ran local CLI builds with optional native codecs, the macOS launcher and embedded CPython 3.12. The public source includes the core and CLI. The native desktop launcher has additional optimizations. Its times and sizes may differ from the Python CLI. Current Store and GitHub downloads are unchanged.
+- The test machine was an Apple M4 with 10 CPU cores, 16 GiB of memory and macOS 27.2. We ran local CLI builds with optional native codecs, the macOS launcher and embedded CPython 3.12. The public source includes the core and CLI. The native desktop launcher has additional optimizations. Its times and sizes may differ from the Python CLI.
 - We ran `nop c INPUT -o ARCHIVE -m hybrid --no-progress` and substituted `fast` and `max` for the other modes. The reference piped USTAR into `zstd -3 -T0`. Each time includes process startup through exit. Testing measures archive verification separately from extraction. Hardware load and storage activity can affect these results.
 - We rotated all five configurations across three complete rounds, then ran another 48 folder rounds and six rounds of real inputs with Fast, Hybrid and TAR + Zstandard -3. Each column shows the median of round totals. The 27-input series excludes case 21, the generated CSV directory. Its first three rounds reuse the corresponding trials from the full set.
 - We checked the source inventories, binaries, archive hashes, directory sets, paths, file sizes and SHA-256 digests. All **632,832 restored-file comparisons** matched across 1,065 archives. This count includes repeated checks. It counts each extraction only once. We also matched the SHA-256 digests of all 261 Fast, Maximum and previous Hybrid archives from the three complete rounds against our earlier run.
@@ -1968,7 +2015,7 @@ Adding a generated CSV directory brought the set to 28 inputs, 40,171 files and 
 
 ### Test setup and verification
 
-- The test machine was an Apple M4 with 10 CPU cores, 16 GiB of memory and macOS 27.2. We ran local CLI builds with optional native codecs, the macOS launcher and embedded CPython 3.12. The public source includes the core and CLI. The native desktop launcher has additional optimizations. Its times and sizes may differ from the Python CLI. Current Store and GitHub downloads are unchanged.
+- The test machine was an Apple M4 with 10 CPU cores, 16 GiB of memory and macOS 27.2. We ran local CLI builds with optional native codecs, the macOS launcher and embedded CPython 3.12. The public source includes the core and CLI. The native desktop launcher has additional optimizations. Its times and sizes may differ from the Python CLI.
 - We ran `nop c INPUT -o ARCHIVE -m hybrid --no-progress` and substituted `fast` and `max` for the other modes. The reference piped USTAR into `zstd -3 -T0`. Each time includes process startup through exit. Sub-millisecond differences in the folder extraction medians are too small to establish a consistent speed advantage. Testing measures archive verification separately from extraction. Hardware load and storage activity can affect these results.
 - We rotated all five configurations across three complete rounds, then ran another 48 folder rounds and six rounds of real inputs with Fast, Hybrid and TAR + Zstandard -3. Each column shows the median of round totals. The 27-input series excludes case 21, the generated CSV directory. Its first three rounds reuse the corresponding trials from the full set.
 - We checked the source inventories, binaries, archive hashes, directory sets, paths, file sizes and SHA-256 digests. All **632,832 restored-file comparisons** matched across 1,065 archives. This count includes repeated checks. It counts each extraction only once. We also matched the SHA-256 digests of all 261 Fast, Maximum and previous Hybrid archives from the three complete rounds against our earlier run.
@@ -2051,7 +2098,7 @@ Adding a generated CSV directory brought the set to 28 inputs, 40,171 files and 
 
 ### How we measured the mixed data
 
-- The test machine was an Apple M4 with 10 CPU cores, 16 GiB of memory and macOS 27.2. We ran local CLI builds with optional native codecs, the macOS launcher and embedded CPython 3.12. The public source includes the core and CLI. The native desktop launcher has additional optimizations. Its times and sizes may differ from the Python CLI. Current Store and GitHub downloads are unchanged.
+- The test machine was an Apple M4 with 10 CPU cores, 16 GiB of memory and macOS 27.2. We ran local CLI builds with optional native codecs, the macOS launcher and embedded CPython 3.12. The public source includes the core and CLI. The native desktop launcher has additional optimizations. Its times and sizes may differ from the Python CLI.
 - We ran `nop c INPUT -o ARCHIVE -m hybrid --no-progress` and substituted `fast` and `max` for the other modes. The reference piped USTAR into `zstd -3 -T0`. Each time includes process startup through exit. Testing measures archive verification separately from extraction. Hardware load and storage activity can affect these results.
 - We rotated all five configurations across three complete rounds, then ran another 48 folder rounds and six rounds of real inputs with the new Fast, Hybrid and TAR + Zstandard -3. Each column shows the median of round totals. The 27-input series excludes case 21, the generated CSV directory. Its first three rounds reuse the corresponding trials from the full set.
 - We checked the source inventories, binaries, archive hashes, directory sets, paths, file sizes and SHA-256 digests. All **632,832 restored-file comparisons** matched across 1,065 archives. This count includes repeated checks. It counts each extraction only once. We also matched the SHA-256 digests of all 261 Fast, Maximum and previous Hybrid archives from the three complete rounds against our earlier run.
@@ -2124,7 +2171,7 @@ Adding a generated CSV directory brought the set to 28 inputs, 40,171 files and 
 
 ### Test method for parallel streams
 
-- The test machine was an Apple M4 with 10 CPU cores, 16 GiB of memory and macOS 27.2. We ran local CLI builds with optional native codecs, the macOS launcher and embedded CPython 3.12. The public source includes the core and CLI. The native desktop launcher has additional optimizations. Its times and sizes may differ from the Python CLI. Current Store and GitHub downloads are unchanged.
+- The test machine was an Apple M4 with 10 CPU cores, 16 GiB of memory and macOS 27.2. We ran local CLI builds with optional native codecs, the macOS launcher and embedded CPython 3.12. The public source includes the core and CLI. The native desktop launcher has additional optimizations. Its times and sizes may differ from the Python CLI.
 - We ran `nop c INPUT -o ARCHIVE -m hybrid --no-progress` and substituted `fast` and `max` for the other modes. The reference piped USTAR into `zstd -3 -T0`. Each time includes process startup through exit. Testing measures archive verification separately from extraction. Hardware load and storage activity can affect these results.
 - We rotated all five configurations across three complete rounds, then ran another 48 folder rounds and six rounds of real inputs with the new Fast, Hybrid and TAR + Zstandard -3. Each column shows the median of round totals. The 27-input series excludes case 21, the generated CSV directory. Its first three rounds reuse the corresponding trials from the full set.
 - We checked the source inventories, binaries, archive hashes, directory sets, paths, file sizes and SHA-256 digests. All **632,832 restored-file comparisons** matched across 1,065 archives. This count includes repeated checks. It counts each extraction only once. We also matched the SHA-256 digests of all 261 Fast, Maximum and previous Hybrid archives from the three complete rounds against our earlier run.
@@ -2186,7 +2233,7 @@ Adding a generated CSV directory brought the set to 28 inputs, 40,171 files and 
 
 ### How we tested the encoder changes
 
-- The test machine was an Apple M4 with 10 CPU cores, 16 GiB of memory and macOS 27.2. We ran local CLI builds with optional native codecs, the macOS launcher and embedded CPython 3.12. The public source includes the core and CLI. The native desktop launcher has additional optimizations. Its times and sizes may differ from the Python CLI. Current Store and GitHub downloads are unchanged.
+- The test machine was an Apple M4 with 10 CPU cores, 16 GiB of memory and macOS 27.2. We ran local CLI builds with optional native codecs, the macOS launcher and embedded CPython 3.12. The public source includes the core and CLI. The native desktop launcher has additional optimizations. Its times and sizes may differ from the Python CLI.
 - We ran `nop c INPUT -o ARCHIVE -m hybrid --no-progress` and substituted `fast` and `max` for the other modes. The reference piped USTAR into `zstd -3 -T0`. Each time includes process startup through exit. Testing measures archive verification separately from extraction. Hardware load and storage activity can affect these results.
 - We rotated all five configurations across three complete rounds, then ran another 48 folder rounds and six rounds of real inputs with the new Fast, Hybrid and TAR + Zstandard -3. Each column shows the median of round totals. The 27-input series excludes case 21, the generated CSV directory. Its first three rounds reuse the corresponding trials from the full set.
 - We checked the source inventories, binaries, archive hashes, directory sets, paths, file sizes and SHA-256 digests. All **632,832 restored-file comparisons** matched across 1,065 archives. This count includes repeated checks. It counts each extraction only once.
@@ -2235,7 +2282,7 @@ The complete set contained 40,171 files and 105,699,720 bytes. Hybrid finished p
 
 ### Measurement and verification
 
-- We used a 10-core Apple M4 with 16 GiB of memory and macOS 27.2, the native macOS launcher, embedded CPython 3.12 and optional native codecs. The public CLI includes Hybrid. The timed desktop launcher has additional optimizations. Source-only runs may differ in speed and size. Store and GitHub downloads are unchanged.
+- We used a 10-core Apple M4 with 16 GiB of memory and macOS 27.2, the native macOS launcher, embedded CPython 3.12 and optional native codecs. The public CLI includes Hybrid. The timed desktop launcher has additional optimizations. Source-only runs may differ in speed and size.
 - The command was `nop c INPUT -o ARCHIVE -m hybrid --no-progress`, with `fast` and `max` for the other NOP modes. The reference streamed USTAR through `zstd -3 -T0`. Timings include command startup through exit. Test time measures archive verification separately.
 - Three rounds rotated all four configurations. The 27-input totals exclude the generated directory, case 21. For Hybrid and TAR + Zstandard -3, we added six paired real-input runs and 12 paired folder runs. Because folder times varied widely, we added 36 more paired folder rounds with the same binaries and alternating order. All 51 folder rounds contribute to the medians. Each column shows the median of round totals. Raw times are in nanoseconds. The CSV labels use `candidate-hybrid`, `candidate-fast`, `candidate-max` and `tar-zstd3`.
 - After every extraction, we compared the directory set, relative paths, sizes and file SHA-256 hashes. All **502,572 file comparisons** matched. The 27-input subset of the original three rounds counts only once. We also rechecked the source manifests, CLI binaries and hashes of all 768 archives.
@@ -2293,7 +2340,7 @@ These are the same 171 files as the folder test, split into 27 archives. The tab
 
 ### How to interpret the results
 
-- Both NOP builds used the macOS launcher with embedded CPython 3.12 and native codecs. Prior Balanced used the encoder before this speed update. The public source includes the core codec changes. The desktop package's native launcher adds a separate path for eligible folders. Running the Python CLI alone can give different timings and sizes. The Store and GitHub packages are unchanged.
+- Both NOP builds used the macOS launcher with embedded CPython 3.12 and native codecs. Prior Balanced used the encoder before this speed update. The public source includes the core codec changes. The desktop package's native launcher adds a separate path for eligible folders. Running the Python CLI alone can give different timings and sizes.
 - We used `nop c INPUT -o ARCHIVE -m fast --no-progress` for Fast and changed the mode for Balanced and Maximum. The reference streamed USTAR through `zstd -3 -T0`. We rotated the order of the five configurations and timed each command from launch to exit. Except for the 15-round comparison, each column is the median of three rounds. We summed the individual inputs within a round before computing the median.
 - Test time measures archive verification separately from extraction. After extraction we compared every path, file size, SHA-256 hash and directory with the source. All **609,234 file comparisons** matched across the 459 round trips. The 27-input table reuses a subset of those trials.
 - The CSV files label the three new modes `candidate-fast`, `candidate-balanced` and `candidate-max`. The other labels are `prior-balanced` and `tar-zstd3`. In the separate trials, case 21 is the generated directory. Execution times are in nanoseconds. This comparison covers one machine and one data set.
@@ -2359,7 +2406,7 @@ After timing, we compared restored paths, byte counts and SHA-256 hashes with th
 
 ## Source build comparison
 
-On December 28, 2026, NOPECUBE LLC repeated the tests on a 10-core Apple M4 with 16 GiB of memory and macOS 27.2. **Source** is the encoder tested on December 28, before the macOS speed update. **Previous** is the encoder before these changes. Both ran with CPython 3.12, compiled codec modules and optional native acceleration. The Store app and downloadable 1.8.7 packages have not been replaced.
+On December 28, 2026, NOPECUBE LLC repeated the tests on a 10-core Apple M4 with 16 GiB of memory and macOS 27.2. **Source** is the encoder tested on December 28, before the macOS speed update. **Previous** is the encoder before these changes. Both ran with CPython 3.12, compiled codec modules and optional native acceleration.
 
 ### One folder
 

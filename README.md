@@ -1,41 +1,77 @@
-[![NOP Compress by NOPECUBE LLC. NOP 1.8.7 Balanced used 45.8% less space for a 171-file folder. Every file was restored byte for byte.](nop-cover.png)](https://nopecube.com/projects/nop-compress/)
+# NOP Compress 1.8.16
 
-<p align="center"><a href="#downloads"><b>Downloads</b></a> &nbsp; · &nbsp; <a href="#source-code">Source code</a> &nbsp; · &nbsp; <a href="#first-archive">Quick start</a> &nbsp; · &nbsp; <a href="CHANGELOG.md">Source changes</a> &nbsp; · &nbsp; <a href="BENCHMARKS.md">Benchmark tables</a> &nbsp; · &nbsp; <a href="https://nopecube.com/projects/nop-compress/">Interactive charts</a></p>
+**[Download for Windows, macOS or Linux](#downloads)** · [Create your first archive](#first-archive) · [Release notes](CHANGELOG.md) · [Package tests](BENCHMARKS.md#release-package-checks) · [Source code](#source-code)
 
-**[Get NOP Compress free on Microsoft Store](https://apps.microsoft.com/detail/9N37T48KN454)** for Windows. NOPECUBE LLC also provides [GitHub 1.8.7 Beta 1 downloads](#downloads) for Windows, macOS and Linux.
+**Hybrid** is available in the [1.8.16 GitHub release](https://github.com/nopecube/nop-compress/releases/tag/v1.8.16). Choose it for a folder that mixes documents, photos and fonts. NOP picks a lossless encoding for the data it finds. NOP compresses and extracts files on your computer.
 
-**[Version 1.8.16](CHANGELOG.md) is available as development source.** Its Hybrid codec changes apply to builds from source. The Microsoft Store app and GitHub beta packages are separate distributions.
+On our 171-file Mac test, Hybrid packed **105.23 MB into 56.89 MB**. It saved 7.71 MB compared with Fast. Maximum saved a further 3.47 MB and took longer to create and extract the archive. [Compare the modes and test conditions](#compression-and-speed).
 
-**NOP Compress** packs files locally into a lossless `.nop` archive. Test it before sharing, then extract to a fresh folder. Use **Balanced** for daily work or **Maximum** when a smaller transfer matters more than time.
-
-Developed by **NOPECUBE LLC**, a U.S. company. English is the primary language of this repository's documentation. [Translations](docs/translations/README.md) are available separately.
-
-**Open source** · [Core and CLI](#source-code) · [Archive format](FORMAT.md) · [Build and test](BUILD.md) · [GPL-3.0-only](LICENSE)
+Developed by **NOPECUBE LLC**, a U.S. company. The [core and CLI](#source-code) are available under [GPL-3.0-only](LICENSE). This repository uses English for its primary documentation. See [translations](docs/translations/README.md) and the [product guide](https://nopecube.com/projects/nop-compress/).
 
 ## Downloads
 
-**Windows** · [Get NOP Compress free on Microsoft Store ↗](https://apps.microsoft.com/detail/9N37T48KN454) · The beta certificate notice below applies only to the Windows files downloaded directly from GitHub.
+**Windows** · [Get NOP Compress free on Microsoft Store](https://apps.microsoft.com/detail/9N37T48KN454). The Store manages its own updates. If you need Hybrid, check the installed version or choose a 1.8.16 package below.
 
-**GitHub beta packages**
+### GitHub release 1.8.16
 
-**[1.8.7 Beta 1](https://github.com/nopecube/nop-compress/releases/tag/v1.8.7-beta.1)** &nbsp;·&nbsp; Choose your operating system and CPU. Keep the originals and a separate backup while testing.
+Choose the download for your operating system and CPU. The [SHA-256 list][sums] covers all five packages. [Check your download](#check-your-download) before opening it.
 
-| Platform | Package | Integrity |
+| Platform | Download | Included tools |
 |:--|:--|:--|
-| macOS 26+ · Apple silicon | [Desktop + CLI ↗](https://github.com/nopecube/nop-compress/releases/download/v1.8.7-beta.1/NOP-1.8.7-macOS-arm64.zip) | [SHA-256](https://github.com/nopecube/nop-compress/releases/download/v1.8.7-beta.1/SHA256SUMS-macOS-arm64.txt) |
-| Windows 11 · x64 | [Setup · Desktop + CLI ↗](https://github.com/nopecube/nop-compress/releases/download/v1.8.7-beta.1/NOP-1.8.7-Windows-x64-Setup.exe) | [SHA-256][win-sha] |
-| Windows 11 · x64 | [Portable ZIP · Desktop + CLI ↗](https://github.com/nopecube/nop-compress/releases/download/v1.8.7-beta.1/NOP-1.8.7-Windows-x64-Desktop.zip) | [SHA-256][win-sha] |
-| Ubuntu 24.04 · x86-64 | [Command line ↗][x86] | [SHA-256][x86-sha] |
-| Ubuntu 24.04 · ARM64 | [Command line ↗][arm] | [SHA-256][arm-sha] |
-
-**GitHub macOS package** · Signed by NOPECUBE LLC and notarized by Apple. Unzip the download and open **NOP.app**. Keep the NOP folder intact for the CLI.
-
-**GitHub Windows packages** · Choose Setup for a per-user installation or extract the entire portable ZIP to a fresh folder. Keep **engine** beside **nop.exe** and **nop-cli.exe**. Open **nop.exe** for the desktop app.
+| Windows 11 · x64 | [Setup installer](https://github.com/nopecube/nop-compress/releases/download/v1.8.16/NOP-1.8.16-Windows-x64-Setup.exe) | Desktop app and CLI |
+| Windows 11 · x64 | [Portable ZIP](https://github.com/nopecube/nop-compress/releases/download/v1.8.16/NOP-1.8.16-Windows-x64-Desktop.zip) | Desktop app and CLI |
+| macOS 26+ · Apple silicon | [Mac ZIP](https://github.com/nopecube/nop-compress/releases/download/v1.8.16/NOP-1.8.16-macOS-arm64.zip) | Desktop app and CLI |
+| Ubuntu 24.04 · x86-64 | [Linux x86-64 tar.gz](https://github.com/nopecube/nop-compress/releases/download/v1.8.16/NOP-1.8.16-Linux-x86_64-CLI.tar.gz) | CLI |
+| Ubuntu 24.04 · ARM64 | [Linux ARM64 tar.gz](https://github.com/nopecube/nop-compress/releases/download/v1.8.16/NOP-1.8.16-Linux-aarch64-CLI.tar.gz) | CLI |
 
 > [!IMPORTANT]
-> The GitHub Windows Setup and portable launchers use our self-signed beta certificate. Windows can show an unknown publisher warning. Check the download’s [SHA-256][win-sha] before opening it. The certificate does not establish a publicly trusted publisher identity.
+> **Windows downloads from GitHub only.** The Setup installer and portable launchers use a self-signed certificate. Windows may display an unknown publisher warning. A matching checksum confirms the file contents against the published list. It cannot establish publisher trust. For installation through Microsoft, use the [free Store app](https://apps.microsoft.com/detail/9N37T48KN454).
 
-The **1.8.7 Beta 1** tag predates the source release. For the open-source edition, [download the main branch](https://github.com/nopecube/nop-compress/archive/refs/heads/main.zip) or clone this repository.
+- **Windows.** Run Setup for a per-user installation or extract the entire portable ZIP to a new folder. Keep the `engine` folder beside `nop.exe` and `nop-cli.exe`. Open `nop.exe` for the desktop app.
+- **macOS.** NOPECUBE LLC signed the app with Developer ID and Apple notarized it. Unzip the download and open **NOP.app**. Keep the `nop` link beside the app for Terminal commands.
+- **Linux.** Extract the archive for your CPU. Open a terminal in the resulting `NOP` folder and run `./nop --version`. Both packages target Ubuntu 24.04 with glibc 2.39.
+
+[Older downloads · 1.8.7 Beta 1](https://github.com/nopecube/nop-compress/releases/tag/v1.8.7-beta.1) · [Historical benchmarks](BENCHMARKS.md#nop-187-release-measurements)
+
+## First archive
+
+1. **Pick a folder.** Choose a destination outside it. Select the NOP format and **Hybrid** in the desktop app, or use the commands below.
+2. **Check the archive.** Run the integrity check after creation and again after transferring the file.
+3. **Restore separately.** Extract to a fresh folder and compare the files with your originals. Keep your originals for permissions, extended attributes and other metadata.
+
+For the GitHub packages, open a terminal in the folder containing `nop`. Replace `Project` with your input path. On Windows, use `.\nop-cli.exe` in place of `./nop`.
+
+```sh
+./nop --version
+./nop c Project -o Project.nop -m hybrid --verify
+./nop t Project.nop
+./nop x Project.nop -o Restored
+```
+
+**Sharing an archive** · Use NOP 1.8.16 on the receiving computer to read all the Hybrid encodings in this release. If someone uses an older NOP reader, [create a compatible unencrypted archive](BUILD.md#share-an-archive). Choose ZIP for recipients who use another archive tool.
+
+### Check your download
+
+Save [SHA256SUMS.txt][sums] alongside your download. Find the line with your exact filename. On macOS and Windows, compare all 64 hexadecimal digits with the output for that file. Uppercase and lowercase letters represent the same digits.
+
+**macOS** · In Terminal, run this in the download directory.
+
+```sh
+shasum -a 256 NOP-1.8.16-macOS-arm64.zip
+```
+
+**Windows** · In PowerShell, run the line for your download.
+
+```powershell
+(Get-FileHash .\NOP-1.8.16-Windows-x64-Setup.exe -Algorithm SHA256).Hash
+(Get-FileHash .\NOP-1.8.16-Windows-x64-Desktop.zip -Algorithm SHA256).Hash
+```
+
+**Ubuntu** · Look for your package filename followed by `OK`. The command skips files you did not download.
+
+```sh
+sha256sum --check --ignore-missing SHA256SUMS.txt
+```
 
 ## Source code
 
@@ -48,10 +84,10 @@ The NOP core, command-line interface, archive format specification, build helper
 | [Build instructions](BUILD.md) · [Archive tests](test_nop_archive.py) | Optional acceleration, encryption and the test suite |
 | [Third-party notices](THIRD_PARTY.md) | Upstream code, licenses and local changes |
 
-Use CPython 3.12 in a fresh directory. Check the version before comparing results with the [source change log](CHANGELOG.md).
+Use CPython 3.12 in a fresh directory. Check the version before comparing results with the [release notes](CHANGELOG.md).
 
 ```sh
-git clone https://github.com/nopecube/nop-compress.git
+git clone --branch v1.8.16 --depth 1 https://github.com/nopecube/nop-compress.git
 cd nop-compress
 python3 nop.py --version
 python3 nop.py compress FORMAT.md -o sample.nop --verify
@@ -65,19 +101,23 @@ Copyright © NOPECUBE LLC. The GPL-covered materials come without any warranty, 
 
 ## Compression and speed
 
-Try **Hybrid** in the 1.8.16 development source with `python3 nop.py c Project -m hybrid -o Project.nop`. The [optional native codecs](BUILD.md#optional-native-acceleration) handle JPEG entropy data, restore ICU tables in parallel and compress TrueType data in separate streams.
+**[Package checks](BENCHMARKS.md#release-package-checks)** · The Windows CLI and both Ubuntu packages restored all 171 files in a Mac archive. The Mac CLI then restored all 171 files from each Linux archive. Every file matched its original SHA-256 digest. The Linux x86-64 checks used Rosetta in an ARM64 guest.
 
-The `NJD4` and `NJP1` JPEG frames and ICU `NSI2` layout 3 require version 1.8.13 or later with the relevant native codecs. Earlier frame types remain readable. Use `--compatible` to share unencrypted archives with older installations. The Microsoft Store app and GitHub 1.8.7 downloads are unchanged.
+Choose **Fast** for short jobs, **Hybrid** for a balance of time and space, or **Maximum** for smaller transfers. Balanced remains the CLI default. The [native codecs](BUILD.md#optional-native-acceleration) handle JPEG entropy data, restore ICU tables in parallel and compress TrueType data in separate streams.
+
+The `NJD4` and `NJP1` JPEG frames and ICU `NSI2` layout 3 require version 1.8.13 or later with the relevant native codecs. Earlier frame types remain readable. Use `--compatible` to share unencrypted archives with older installations.
 
 On our **171-file folder**, Hybrid used **56,892,345 bytes**, compared with 56,945,801 for Hybrid 1.8.15 and 53,422,428 for Maximum. Hybrid packed the folder in 0.2437 s and extracted it in 0.1757 s. Fast took 0.1327 s and 0.1571 s, respectively.
 
-These are medians from 51 Fast and Hybrid folder rounds on one Mac with the native launcher. We measured Maximum and the previous Hybrid build in three complete rounds. Every restored file matched the original by SHA-256. Results from the Python CLI and distributed applications may differ.
+These development measurements are medians from 51 Fast and Hybrid folder rounds on one Mac with the native launcher. We measured Maximum and the previous Hybrid build in three complete rounds. Every restored file matched the original by SHA-256. Results from the Python CLI and distributed applications may differ.
 
 [All three workloads and test methods](BENCHMARKS.md#hybrid-reader-comparison) · [Round totals](docs/runtime-rounds.csv) · [Earlier Hybrid results](BENCHMARKS.md#hybrid-decode-comparison) · [Five alternatives](BENCHMARKS.md#source-build-comparison)
 
 ## NOP 1.8.7 downloads and benchmarks
 
-The charts below cover the [1.8.7 release measurements](BENCHMARKS.md#nop-187-release-measurements). For the current source build, see [Hybrid 1.8.16](BENCHMARKS.md#hybrid-reader-comparison).
+The charts below cover the [1.8.7 release measurements](BENCHMARKS.md#nop-187-release-measurements). For 1.8.16, see the [package checks](BENCHMARKS.md#release-package-checks) and [Hybrid comparison](BENCHMARKS.md#hybrid-reader-comparison).
+
+[![NOP Compress by NOPECUBE LLC. NOP 1.8.7 Balanced used 45.8% less space for a 171-file folder. Every file was restored byte for byte.](nop-cover.png)](https://nopecube.com/projects/nop-compress/)
 
 ### One folder, six archivers
 
@@ -126,60 +166,18 @@ The Ubuntu ARM64 guest had 4 virtual CPUs and 5 GiB of memory. The x86-64 build 
 
 ## From Mac to Windows and back
 
+These transfers used the earlier **1.8.7 Beta 1** packages.
+
 [![All 104 file comparisons passed. Four transfers, each with 26 files, covered plain and encrypted archives in both directions.](nop-exchange.png)](exchange.csv)
 
 We opened the Mac archives on Windows, then sent newly created Windows archives back to the Mac. **Every restored file matched its original SHA-256.** Both systems produced identical unencrypted archives. The encrypted archives differed in bytes and recovered the same files. We also tested a damaged copy of each archive. Both readers rejected the copies and left no partial files.
 
 [Inspect the four transfers and archive digests](exchange.csv)
 
-## First archive
-
-1. **Choose a folder.** Pick an output location outside it. A recipient needs NOP to unpack a `.nop` file. Choose ZIP when the recipient uses a different archiver.
-2. **Create and verify.** Use Balanced and enable verification. Run the integrity check again after moving the archive.
-3. **Restore separately.** Extract to a new folder. Keep your originals if you need permissions, extended attributes or a recovery copy.
-
-For the GitHub downloads, open a terminal in the unpacked NOP directory. Replace `Project` with your input path. On Windows, replace `./nop` with `.\nop-cli.exe`.
-
-```sh
-./nop c Project -o Project.nop -m balanced --verify
-./nop t Project.nop
-./nop x Project.nop -o Restored
-```
-
-<details>
-<summary><strong>How do I check the download?</strong></summary>
-
-Compare the full digest with the SHA-256 file for your platform before opening the package. On Linux, put both downloads in the same directory. Use the checksum file that matches your CPU.
-
-```sh
-# Ubuntu x86-64
-sha256sum --check SHA256SUMS-x86_64.txt
-
-# Ubuntu ARM64
-sha256sum --check --ignore-missing SHA256SUMS.txt
-```
-
-**macOS** · Run this in the download directory.
-
-    shasum -a 256 -c SHA256SUMS-macOS-arm64.txt
-
-**Windows** · In PowerShell, run the command for your download. Compare the full result with the matching line in **SHA256SUMS-Windows-Desktop.txt**.
-
-    (Get-FileHash .\NOP-1.8.7-Windows-x64-Setup.exe -Algorithm SHA256).Hash
-    (Get-FileHash .\NOP-1.8.7-Windows-x64-Desktop.zip -Algorithm SHA256).Hash
-
-</details>
-
-### Read the guide in your language
+## Read the guide in your language
 
 [English](https://nopecube.com/projects/nop-compress/) · [Turkish](https://nopecube.com/tr/projects/nop-compress/) · [Arabic](https://nopecube.com/ar/projects/nop-compress/) · [Spanish](https://nopecube.com/es/projects/nop-compress/) · [French](https://nopecube.com/fr/projects/nop-compress/) · [Brazilian Portuguese](https://nopecube.com/pt-br/projects/nop-compress/) · [Simplified Chinese](https://nopecube.com/zh-hans/projects/nop-compress/) · [Hindi](https://nopecube.com/hi/projects/nop-compress/) · [Bengali](https://nopecube.com/bn/projects/nop-compress/)
 
 © NOPECUBE LLC. Third-party components retain their respective licenses.
 
-[x86]: https://github.com/nopecube/nop-compress/releases/download/v1.8.7-beta.1/NOP-1.8.7-Linux-x86_64-CLI.tar.gz
-[x86-sha]: https://github.com/nopecube/nop-compress/releases/download/v1.8.7-beta.1/SHA256SUMS-x86_64.txt
-[arm]: https://github.com/nopecube/nop-compress/releases/download/v1.8.7-beta.1/NOP-1.8.7-Linux-aarch64-CLI.tar.gz
-[arm-sha]: https://github.com/nopecube/nop-compress/releases/download/v1.8.7-beta.1/SHA256SUMS.txt
-
-[win-sha]: https://github.com/nopecube/nop-compress/releases/download/v1.8.7-beta.1/SHA256SUMS-Windows-Desktop.txt
-
+[sums]: https://github.com/nopecube/nop-compress/releases/download/v1.8.16/SHA256SUMS.txt
