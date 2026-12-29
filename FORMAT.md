@@ -2,7 +2,9 @@
 
 [Turkish translation](docs/translations/tr/FORMAT.md)
 
-Version 1.8.11 adds [JPEG DC prediction](#predicted-jpeg-differences-in-njd3) and [context-coded TrueType opcodes](#context-coded-truetype-opcodes). Both encodings require a 1.8.11 reader with the appropriate codecs. The ICU encoder still writes the existing `NSI2` layout.
+Version 1.8.12 adds [three-byte TrueType contexts](#three-byte-truetype-contexts) and paired Mach-O packets (`NSB1` code 130). The latter requires the 1.8.12 native byte-lane decoder. Use `--compatible` to share unencrypted archives with older readers. The JPEG and ICU frame layouts are unchanged.
+
+Version 1.8.11 introduced [JPEG DC prediction](#predicted-jpeg-differences-in-njd3) and [context-coded TrueType opcodes](#context-coded-truetype-opcodes). Both encodings require a 1.8.11 reader with the appropriate codecs. The ICU encoder still writes the existing `NSI2` layout.
 
 Version 1.8.10 introduced [counted AC symbols](#counted-ac-symbols-in-njd2) for JPEG and [independent TrueType instruction packets](#independent-truetype-instruction-packets). These frames require a 1.8.10 reader with the corresponding codecs. Use `--compatible` when sharing unencrypted archives with earlier readers.
 
@@ -70,13 +72,17 @@ Methods 14–16 are written in the first and only frame of a file. Each requires
 
 - **14** — Four ASCII bytes `NSL2`, one LZMA2 dictionary property byte, and one terminated raw LZMA2 stream. The dictionary is at most 16 MiB. No external dictionary is required.
   Version 1.8.4 can also store little-endian ICU `CmnD` packages with the `NSI1` signature. The dictionary byte and LZMA2 stream follow the same rules. In the LZMA2 output, resources are ordered by data format, 16 KiB size bucket, and first alias. Positions in the table of contents reflect this order. The decoder restores physical order by first name and rewrites the positions. Record alignment padding and aliases sharing a position are preserved.
-  The `NSB1` signature introduced in 1.8.5 is followed by a one-byte transform code, a little-endian `uint32` intermediate length, and one Brotli stream except for code 129. The original file is at most 8 MiB, and the intermediate length is between 1 and the original length. The stream produces exactly the intermediate length in bytes. Excess input, premature termination, and results inconsistent with the original length are rejected.
+  The `NSB1` signature introduced in 1.8.5 is followed by a one-byte transform code, a little-endian `uint32` intermediate length, and one Brotli stream except for codes 129 and 130. The original file is at most 8 MiB, and the intermediate length is between 1 and the original length. The stream produces exactly the intermediate length in bytes. Excess input, premature termination, and results inconsistent with the original length are rejected.
   - Code `1` means direct data. Values `2–64` specify record width `w`. In both cases, the intermediate length equals the original length. Column `j` contains positions `j, j+w, j+2w, …` of the original file. The decoder reads columns in increasing order starting at zero. No padding is added to the final incomplete record.
   - Code `128` is used for NUL-free ASCII text with every line ending in LF. For each line, the low seven bits of the marker with its high bit set give the number of bytes to copy from the start of the previous line. The previous line's LF is excluded. The first line has a count of zero. The remaining bytes, with their high bits clear, follow until the next marker or end of stream. The decoder restores the LF byte. The remaining bytes cannot contain NUL or LF. Other transform codes are invalid.
   - Code `129` is for multi-architecture Mach-O files containing two CPU families. The intermediate length equals the original length. First come the original big-endian `CA FE BA BE` header, the 32-bit architecture count (2–32), and the original 20-byte table entry for each architecture. Next come the length of the first compressed stream as a big-endian `uint32` and two independent Brotli streams. The second stream exactly fills the remaining space. Neither stream may be empty or larger than its corresponding raw region.
     1. The CPU type in the table changes exactly once. Each start must follow the table and must not overlap the preceding slice. The declared size is at least 4096 bytes, and the slice remains within the file. Each slice also carries the padding up to the next start or end of file.
     2. Slices in each CPU family are divided into 512 KiB stripes from their own starts. Stripes with the same index are placed consecutively in table order. Finished slices are skipped. Padding between the end of the table and the first slice is appended to the first family stream.
     3. If the CPU type is 7 or `0x01000007`, each stripe is scanned from left to right. If five bytes fit, the first byte is `E8` or `E9`, and the fifth byte is `00` or `FF`, the first byte's position within the slice is added to the intervening little-endian three bytes modulo 2²⁴. Decoding subtracts the same value. When five bytes fit, each `E8` or `E9` advances the scan by five bytes even if the high byte is unsuitable for transformation. Otherwise the scan advances by one byte. No matches are searched for across stripes.
+  - Code `130` uses the same original Mach-O header and offset validation as code 129. The intermediate length equals the file length. Exactly four entries are required, with two consecutive entries per CPU family. Each span runs from its table offset to the next offset or end of file, including padding. Let `m` be the shortest span. Require `m >= 2^20` and each span at most `m + floor(m/8)`.
+    1. Eight big-endian `uint32` lengths follow the original 88-byte table and header. Eight independent Brotli streams follow in that order. The lengths must consume the remaining payload exactly. Each is positive and no larger than that packet's decoded length.
+    2. Set `w = ceil(floor(4*m/15)/16384)*16384`. Split every span at offsets `w`, `2*w` and `3*w`. Packet `4*f+j` joins piece `j` of spans `2*f` and `2*f+1` in that order, for `f=0,1` and `j=0..3`. Append the bytes between the table and the first span to packet zero. Each packet must decode to exactly the resulting length.
+    3. Apply the code 129 x86 branch adjustment separately within each piece, using offsets relative to the original span start. Restore the leading padding without applying this adjustment. All other bytes are unchanged.
   - Version 1.8.6 adds the `NSI2` signature for large ICU `CmnD` packages. The original length is 16–64 MiB and a multiple of 16. The payload is smaller than the original length. All numbers below are little-endian.
     1. Four `uint16` values give the counts of other regions, `ResB`, `Dict`, and `cnvt` regions, in that order. The first group contains at least one region, and the other three groups together contain at least one. The total is at most 25,001. A position shared by multiple names is stored once. The 1.8.7 encoder may split key, text, and table fields of suitable `ResB` records into separate regions at 16-byte boundaries. The decoder uses the same position table.
     2. Each region has one `uint32` word in group order. The low 28 bits give its starting position in the original file. The four high bits select a layout. The first word must be zero. Positions must be unique, 16-byte aligned, and smaller than the file size. A region ends physically at the next start position. The last region ends at the end of the file. The header, table of contents, names, and padding bytes are also entirely within these regions.
@@ -186,13 +192,21 @@ The channel's stored length includes five little-endian `uint32` lengths followe
 
 #### Context-coded TrueType opcodes
 
-In 1.8.11, bit 29 in the glyph offset selects four-state rANS for the six packets of channel 9. It requires bits 30 and 31 and channel 9 method bits `00`. Channel 11 keeps the six Brotli streams described above. Clear bits 29 through 31 to obtain the offset. The packet lengths and their raw boundaries are unchanged.
+In 1.8.11, bit 29 in the glyph offset selects four-state rANS for the six packets of channel 9. It requires bits 30 and 31 and channel 9 method bits `00`. Channel 11 keeps the six Brotli streams described above. With bit 28 clear, remove bits 29 through 31 to obtain the offset. The packet lengths and their raw boundaries are unchanged.
 
 Each opcode packet has its own models and state. All multibyte integers below are little-endian. A `uint16` count `n` from 0 through 256 is followed by `n` distinct two-byte contexts in chronological order within each pair (older opcode first). The model for listed pair `i` has number `256+i` with zero-based indexing. For any other pair use the newer opcode as the model number.
 
 Read `256+n` models in order. Each starts with a `uint16` symbol count from 0 through 256, then that many pairs of a byte symbol and a positive `uint16` frequency. Symbols increase strictly. Frequencies in a nonempty model must sum to 1024. Its symbol intervals are consecutive, in symbol order, starting at zero. Reject any attempt to use an empty model.
 
 Read four `uint32` initial states of at least 65536. Split the output packet into four consecutive slices of equal length, assigning one additional byte to each of the first `length mod 4` slices. Each slice has an independent two-byte history initialized to zeros. For output event `i`, select slice and state `j = i mod 4`. In that slice's model, find the interval containing `slot = x & 1023` for state `x`. Append its symbol to slice `j` and update that slice's history. For interval start `s` and frequency `f`, set `x = (x >> 10) * f + slot - s`. If `x < 65536`, consume the next `uint16` from the shared input and set `x = (x << 16) | word`. After exactly the declared raw length in events, require all four states to equal 65536 and the input to be exhausted. Concatenate slices in order, then concatenate packets in order.
+
+### Three-byte TrueType contexts
+
+Version 1.8.12 adds bit 28 in the method 16 glyph offset. It requires bits 29, 30 and 31. Clear all four flags to recover the offset. With bit 28 set, channel 9 retains the six rANS packets and method bits `00` defined above. Each slice now starts with three zero bytes of history. Given the three most recent bytes `a, b, c` from oldest to newest, use the two-byte key `((b + 197*a) mod 256, c)` to look up an extra model. Histories with the same key share a model. Use model `c` when the key is absent. Append the decoded byte to the original three-byte history, dropping its oldest byte. All frequency, state and packet validation rules remain in effect.
+
+When bit 28 is set, method bits `00` on a nonempty channel 12 (the high bytes of PUSH words) indicate one rANS packet with the same three-byte model. This representation requires at least 256 KiB of raw channel data. The whole stored channel forms one packet without a length prefix or a six-part header. Other channel 12 method codes keep their existing meanings. A zero-length channel still has two zero fields. Channel 11 keeps its existing six independent Brotli streams.
+
+The 1.8.12 reader accepts the earlier two-byte contexts when bit 29 is set and bit 28 is clear. Files using bit 28 need a 1.8.12 reader with the relevant codecs. Use `--compatible` when sharing unencrypted archives with earlier readers.
 
 ## Small-file group
 
@@ -242,9 +256,9 @@ Each record contains a `uint8` method, a `uint32` payload length, and a payload 
 | 10 | Independent block storing embedded Base64 fields as binary data (NOP 1.3) |
 | 11 | Text block separating decimal digits and hexadecimal fields (NOP 1.5) |
 | 13 | File-wide XOR rules (1.7) or NPQ1 numeric records (1.8.7) |
-| 14 | Independent LZMA2 file, transformed Brotli stream, or parallel resource tables and binary slices (NOP 1.8.7) |
+| 14 | Independent LZMA2 file, transformed Brotli stream, or parallel resource tables and binary slices (NOP 1.8.7), including paired Mach-O packets (1.8.12) |
 | 15 | JPEG repacked with Brunsli (NOP 1.8), `NJD1` (1.8.9), `NJD2` (1.8.10) or `NJD3` (1.8.11) |
-| 16 | TrueType channels (NOP 1.8), optionally grouped (1.8.8) with split instruction streams (1.8.10) or context-coded opcodes (1.8.11) |
+| 16 | TrueType channels (NOP 1.8), optionally grouped (1.8.8) with split instruction streams (1.8.10) or context-coded opcodes (1.8.11) and three-byte contexts (1.8.12) |
 | 17 | JPEG byte stuffing with an exception table (NOP 1.8.8) |
 | 252 | Conversion between binary data and Base64 text with new bytes (NOP 1.2) |
 | 253 | Shared segments from previous blocks and new bytes (NOP 1.2) |

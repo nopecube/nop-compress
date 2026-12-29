@@ -164,6 +164,45 @@ class ResourcePlanes(unittest.TestCase):
 
     @unittest.skipUnless(hasattr(nop_repack._native, "encode_stream_hybrid"),
                          "hybrid native resource codec not built")
+    def test_hybrid_invalid_last_piece_joins_parallel_restore(self):
+        # Keep all outer lengths valid. An invalid Brotli window in the
+        # last piece must fail even when other planes have already finished.
+        wire = nop_repack._native.encode_stream_hybrid(self.raw, 10)
+        pos = 12 + 4 * sum(struct.unpack_from("<4H", wire, 4))
+        while pos < len(wire):
+            stored, = struct.unpack_from("<I", wire, pos)
+            self.assertGreater(stored, 0)
+            payload = pos + 4
+            pos = payload + stored
+        self.assertEqual(pos, len(wire))
+        broken = wire[:payload] + b"\x0f" + wire[payload+1:]
+        for _ in range(3):
+            with self.assertRaises(ValueError):
+                codec.decode(broken, len(self.raw))
+            self.assertEqual(codec.decode(wire, len(self.raw)), self.raw)
+
+    @unittest.skipUnless(hasattr(nop_repack._native, "encode_lane"),
+                         "native Brotli encoder not built")
+    def test_many_layout_transitions_use_bounded_restore(self):
+        # More than 128 small alternating lanes followed by a long region
+        # forces the two-pass path. No lane may skip its first or last byte.
+        size = 16 << 20
+        starts = list(range(16, 16 * 161, 16))
+        words = [0] + [start | ((1 + i % 2) << 28) for i, start in enumerate(starts)]
+        frame = bytearray(struct.pack("<4s4H", b"NSI2", 1, len(starts), 0, 0))
+        frame += struct.pack(f"<{len(words)}I", *words)
+        frame += bytes(24)
+        half = (size - 16) // 2
+        parts = (half + (3 << 20) - 1) // (3 << 20)
+        for _ in range(2):
+            for i in range(parts):
+                length = half*(i+1)//parts - half*i//parts
+                data = nop_repack._native.encode_lane(b"z" * length)
+                frame += struct.pack("<I", len(data)) + data
+        self.assertEqual(codec.decode(bytes(frame), size), bytes(16) + b"z" * (size - 16))
+
+    @unittest.skipUnless(hasattr(nop_repack._native, "encode_stream_hybrid"),
+                         "hybrid native resource codec not built")
     def test_hybrid_ordered_index_with_and_without_adjacent_aliases(self):
         hybrid = nop_repack._native.encode_stream_hybrid
         starts = [1024, 5 << 20, 12 << 20, 13 << 20]

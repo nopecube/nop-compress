@@ -17,6 +17,7 @@ _GROUPED = 1 << 31  # Stored in the glyph offset, outside its size range.
 _GROUPED_MIN = 1 << 20
 _PACKETS = 1 << 30
 _OPCODE_ANS = 1 << 29
+_TRIPLES = 1 << 28
 _PACKET_MIN = 2 << 20
 _PACKET_HEADER = struct.Struct("<5I")
 _LANES = 14
@@ -327,8 +328,8 @@ def encode(data, mode, workers):
     return frame if len(frame) < len(data) else None
 
 
-def _decode_opcodes(data, size):
-    """Decode four interleaved order-two rANS states, never executing glyph code."""
+def _decode_opcodes(data, size, triples=False):
+    """Decode four interleaved rANS states, never executing glyph code."""
     _bounds(len(data) >= 2)
     count = int.from_bytes(data[:2], "little")
     _bounds(count <= 256 and len(data) >= 2 + 2 * count)
@@ -364,12 +365,15 @@ def _decode_opcodes(data, size):
     starts = [j * (size // 4) + min(j, size % 4) for j in range(4)]
     for i in range(size):
         j = i & 3
-        key, x = keys[j], states[j]
+        history, x = keys[j], states[j]
+        # A third history byte changes only the high byte of the model key.
+        key = ((history + ((history >> 8) & 0xff00) * 197) & 65535
+               if triples else history & 65535)
         table = models[extra.get(key, key & 255)]
         _bounds(table)
         c, freq, start = table[x & 1023]
         result[starts[j] + i // 4] = c
-        keys[j] = ((key << 8) | c) & 65535
+        keys[j] = ((history << 8) | c) & 0xffffff
         x = (x >> 10) * freq + (x & 1023) - start
         if x < 65536:
             _bounds(p + 2 <= len(data))
@@ -382,8 +386,8 @@ def _decode_opcodes(data, size):
 
 def _decode_lane(args):
     raw_size, method, payload = args
-    if method == _OPCODE_ANS:
-        return _decode_opcodes(payload, raw_size)
+    if method in (_OPCODE_ANS, _TRIPLES):
+        return _decode_opcodes(payload, raw_size, method == _TRIPLES)
     if not raw_size:
         return b""
     if method == _BROTLI:
@@ -473,6 +477,10 @@ def decode(payload, size):
     grouped = bool(g & _GROUPED)
     packets = bool(g & _PACKETS)
     opcode_ans = bool(g & _OPCODE_ANS)
+    triples = bool(g & _TRIPLES)
+    if triples:
+        _bounds(opcode_ans)
+        g &= ~_TRIPLES
     if opcode_ans:
         _bounds(packets)
         g &= ~_OPCODE_ANS
@@ -498,7 +506,7 @@ def decode(payload, size):
             _bounds(raw_size >= _PACKET_MIN and stored > _PACKET_HEADER.size)
             if lane == 9 and opcode_ans:
                 _bounds(method == 0)
-                method = _OPCODE_ANS
+                method = _TRIPLES if triples else _OPCODE_ANS
             else:
                 _bounds(method == _BROTLI or (lane == _HINT_VALUES_LANE and method == _BROTLI_XOR))
             packet_sizes = _PACKET_HEADER.unpack_from(view, p)
@@ -511,6 +519,9 @@ def decode(payload, size):
                 fields.append((size_j, method, view[start:start+n]))
                 start += n
         else:
+            if triples and lane == 12 and raw_size and method == 0:
+                _bounds(raw_size >= 256 << 10)
+                method = _TRIPLES
             fields.append((raw_size, method, view[p:p+stored]))
         p += stored
     if size >= 4 << 20:

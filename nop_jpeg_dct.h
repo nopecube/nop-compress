@@ -411,24 +411,45 @@ struct Writer3 {
 
   void model(Bytes &out) {
     for (unsigned ctx = 0; ctx < kModels; ++ctx) {
-      unsigned active = 0, total = 0;
-      for (unsigned n : counts[ctx]) {
-        total += n;
-        active += n != 0;
-      }
-      out.push_back(uint8_t(active));
-      unsigned start = 0, sum = 0, seen = 0, next = 0;
+      unsigned symbols[256], active = 0, total = 0;
       for (unsigned s = 0; s < 256; ++s) {
         unsigned n = counts[ctx][s];
-        if (!n)
-          continue;
-        sum += n;
-        // Round the cumulative mass, leaving a slot for each remaining symbol.
-        ++seen;
-        unsigned end = std::clamp<unsigned>(
-            unsigned((uint64_t(sum) * kTotal + (total >> 1)) / total),
-            start + 1, kTotal - active + seen);
-        unsigned f = end - start;
+        if (n) {
+          total += n;
+          symbols[active++] = s;
+        }
+      }
+      out.push_back(uint8_t(active));
+      if (!active)
+        continue;
+      // Rounding a cumulative distribution can starve common symbols
+      // after a run of rare ones. Round individually, then absorb the
+      // residual in the largest bin. If it would vanish, rescale first.
+      unsigned scale = kTotal;
+      for (;;) {
+        unsigned mass = 0, largest = symbols[0];
+        for (unsigned i = 0; i < active; ++i) {
+          unsigned s = symbols[i];
+          uint64_t scaled = uint64_t(counts[ctx][s]) * scale + (total >> 1);
+          unsigned f = std::max(1u, unsigned(scaled / total));
+          ranges[ctx][s].freq = uint16_t(f);
+          mass += f;
+          if (f > ranges[ctx][largest].freq)
+            largest = s;
+        }
+        if (mass < kTotal + ranges[ctx][largest].freq) {
+          auto &peak = ranges[ctx][largest].freq;
+          peak = uint16_t(peak + kTotal - mass);
+          break;
+        }
+        // Each bin gained at most one slot, so mass <= scale + active.
+        scale -= mass - kTotal;
+      }
+      unsigned start = 0, next = 0;
+      for (unsigned i = 0; i < active; ++i) {
+        unsigned s = symbols[i];
+        unsigned f = ranges[ctx][s].freq;
+        unsigned end = start + f;
         unsigned width = ctx >= kDc && ctx < kAc ? 0 : s & 15;
         ranges[ctx][s] = Range3{uint16_t(f), uint16_t(start), width};
         unsigned gap = s - next;

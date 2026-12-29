@@ -139,15 +139,26 @@ static void segment_worker(void *context, size_t index) {
 static size_t encode_segments(const uint8_t *buf, size_t size, uint8_t *dst,
                               size_t cap, size_t group, size_t count, unsigned workers,
                               unsigned postfix, unsigned hint, unsigned quality) {
-    slice_segment parts[4];
-    if (!workers || count < 2 || count > 4 ||
+    slice_segment parts[64];
+    if (!workers || count < 2 || count > 64 ||
         (count - 1) * group >= cap || (count - 1) * group >= size) return 0;
+    /* Record columns can contain incompressible bytes. Allow a few
+       extra bytes per segment, then check the combined stream size. */
+    uint8_t *scratch = count > 8 ? malloc(size + 128 * count) : NULL;
+    if (count > 8 && !scratch) return 0;
     for (size_t i = 0; i < count; ++i) {
         int last = i + 1 == count;
         size_t start = i * group;
+        size_t length = last ? size - start : group;
+        if (scratch) {
+            /* A final partial record adds a byte to each leading column. */
+            const size_t remainder = size % count;
+            start = i * (size / count) + (i < remainder ? i : remainder);
+            length = size / count + (i < remainder);
+        }
         parts[i] = (slice_segment){
-            buf, dst, start, last ? size - start : group,
-            last ? cap - start : group, 0,
+            buf, scratch ? scratch + 128*i : dst, start, length,
+            scratch ? length + 128 : (last ? cap - start : group), 0,
             postfix, hint, quality,
             last ? BROTLI_OPERATION_FINISH : BROTLI_OPERATION_FLUSH
         };
@@ -158,10 +169,15 @@ static size_t encode_segments(const uint8_t *buf, size_t size, uint8_t *dst,
     else dispatch_apply_f(jobs.workers, DISPATCH_APPLY_AUTO, &jobs, segment_worker);
     size_t total = 0;
     for (size_t i = 0; i < count; ++i) {
-        if (!parts[i].stored) return 0;
-        if (i) memmove(dst + total, dst + parts[i].start, parts[i].stored);
+        if (!parts[i].stored || parts[i].stored > cap - total) {
+            free(scratch);
+            return 0;
+        }
+        if (scratch || i)
+            memmove(dst + total, parts[i].dst + parts[i].start, parts[i].stored);
         total += parts[i].stored;
     }
+    free(scratch);
     return total;
 }
 
@@ -172,6 +188,7 @@ static int parallel_slices(slice_task *t, const uint8_t *buf) {
     /* ARM's four-byte-aligned instructions benefit from a match table
        sized for one stripe. Use the full group for variable-width x86.
        Keep all Brotli parameters except the offset constant per family. */
+    if (count > 4) return 0;
     int x86 = t->s->x86[t->first];
     size_t stored = encode_segments(buf, t->raw, t->dst, t->packed, group, count, t->workers,
                                     x86 ? 0 : 2, x86 ? (unsigned)group : STRIPE, 5);
@@ -255,5 +272,129 @@ static size_t slice_streams(const uint8_t *src, size_t stored, uint8_t *dst,
     for (unsigned i=0; i<4; ++i) dst[s.table+i]=(uint8_t)(a.packed>>(24-8*i));
     memmove(dst+header+a.packed, b.dst, b.packed);
     return header+a.packed+b.packed;
+}
+
+/* Pair corresponding regions of two subtypes. Keep the first three
+   cuts page-aligned across all subtypes so related code stays together.
+   Use a smaller tail for trailing tables and signatures. */
+#define PAIRED_SLICES 130u
+enum { PAIR_PARTS = 4, PAIR_COUNT = 8 };
+
+typedef struct {
+    const slice_layout *layout;
+    const uint8_t *input;
+    uint8_t *output;
+    size_t stored;
+    int decode, ok;
+} pair_job;
+
+typedef struct {
+    pair_job jobs[PAIR_COUNT];
+    size_t workers, stripe;
+} pair_group;
+
+static size_t pair_size(const slice_layout *s, size_t j, size_t stripe,
+                        size_t *offset, size_t *length) {
+    const size_t first = (j / PAIR_PARTS) * 2, piece = j % PAIR_PARTS;
+
+    size_t total = j == 0 ? s->off[0] - s->table : 0;
+    for (size_t i = 0; i < 2; ++i) {
+        const size_t n = s->off[first+i+1] - s->off[first+i];
+        offset[i] = stripe * piece;
+        length[i] = piece + 1 == PAIR_PARTS ? n - offset[i] : stripe;
+        total += length[i];
+    }
+    return total;
+}
+
+static void pair_worker(void *context, size_t index) {
+    pair_group *group = context;
+    for (size_t j = index; j < PAIR_COUNT; j += group->workers) {
+        pair_job *part = group->jobs + j;
+        const slice_layout *s = part->layout;
+        const size_t first = (j / PAIR_PARTS) * 2;
+        size_t start[2], length[2];
+        const size_t total = pair_size(s, j, group->stripe, start, length);
+        uint8_t *buf = malloc(total);
+        if (!buf) return;
+        if (part->decode && !lane_inflate(part->input, part->stored, buf, total)) {
+            free(buf);
+            return;
+        }
+        size_t pos = 0;
+        for (size_t i = 0; i < 2; ++i) {
+            const size_t off = s->off[first+i] + start[i];
+            if (!part->decode) memcpy(buf+pos, part->input+off, length[i]);
+            if (s->x86[first+i]) branch_offsets(buf+pos, length[i], start[i], part->decode);
+            if (part->decode) memcpy(part->output+off, buf+pos, length[i]);
+            pos += length[i];
+        }
+        if (!j && total > pos) {
+            if (part->decode) memcpy(part->output+s->table, buf+pos, total-pos);
+            else memcpy(buf+pos, part->input+s->table, total-pos);
+        }
+        if (part->decode) part->ok = 1;
+#if defined(__APPLE__)
+        else {
+            slice_segment enc = {buf, part->output, 0, total, part->stored, 0,
+                s->x86[first] ? 0u : 2u, STRIPE, 6, BROTLI_OPERATION_FINISH};
+            encode_segment(&enc, 0);
+            part->stored = enc.stored;
+            part->ok = enc.stored != 0;
+        }
+#endif
+        free(buf);
+    }
+}
+
+static size_t paired_streams(const uint8_t *src, size_t stored, uint8_t *dst,
+                             size_t expected, int decode, unsigned workers) {
+    slice_layout s;
+    if (!workers || !layout(src, stored, expected, &s) || s.count != 4 || s.split != 2) return 0;
+    const size_t header = s.table + 4 * PAIR_COUNT;
+    if (stored <= header || expected <= header) return 0;
+    size_t shortest = expected, longest = 0;
+    for (unsigned i = 0; i < 4; ++i) {
+        const size_t n = s.off[i+1] - s.off[i];
+        if (n < shortest) shortest = n;
+        if (n > longest) longest = n;
+    }
+    if (shortest < (1u << 20) || longest - shortest > shortest / 8) return 0;
+    pair_group group = {0};
+    /* Even after rounding up, 3 * stripe < shortest for spans >= 1 MiB. */
+    group.stripe = (shortest * 4 / 15 + 16383) & ~(size_t)16383;
+    size_t p = header;
+    for (unsigned j = 0; j < PAIR_COUNT; ++j) {
+        size_t start[2], length[2], raw = pair_size(&s, j, group.stripe, start, length);
+        size_t n = decode ? be32(src+s.table+4*j) : raw;
+        if (!decode && n > stored - p) n = stored - p;
+        if (!n || n > raw || n > stored - p) return 0;
+        group.jobs[j] = (pair_job){&s, decode ? src+p : src,
+                                  decode ? dst : dst+p, n, decode, 0};
+        p += n;
+    }
+    if (decode && p != stored) return 0;
+#if defined(__APPLE__)
+    group.workers = workers < PAIR_COUNT ? workers : PAIR_COUNT;
+    if (group.workers > 1) dispatch_apply_f(group.workers, DISPATCH_APPLY_AUTO, &group, pair_worker);
+    else
+#endif
+    {
+        group.workers = 1;
+        pair_worker(&group, 0);
+    }
+    for (unsigned j = 0; j < PAIR_COUNT; ++j)
+        if (!group.jobs[j].ok) return 0;
+    memcpy(dst, src, s.table);
+    if (decode) return expected;
+    p = header;
+    for (unsigned j = 0; j < PAIR_COUNT; ++j) {
+        const pair_job *part = group.jobs + j;
+        for (unsigned k = 0; k < 4; ++k)
+            dst[s.table + 4*j + k] = (uint8_t)(part->stored >> (24 - 8*k));
+        memmove(dst+p, part->output, part->stored);
+        p += part->stored;
+    }
+    return p;
 }
 #endif

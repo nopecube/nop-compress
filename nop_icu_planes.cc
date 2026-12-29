@@ -360,12 +360,27 @@ static void by_page(const uint8_t *__restrict input, uint8_t *__restrict output,
 template<class Job, class Fn>
 bool parallel(std::vector<Job> &chunks, unsigned workers, Fn run);
 
+template<bool Encode>
+void move_lane(const uint8_t *input, uint8_t *output, const Lane &lane) {
+    if (lane.layout == 2) {
+        by_page<Encode>(input, output, lane);
+    } else if (lane.layout == 1) {
+        for (const auto &s : lane.spans) {
+            if constexpr (Encode) memcpy(output + s.offset, input + s.start, s.length);
+            else memcpy(output + s.start, input + s.offset, s.length);
+        }
+    } else {
+        for (const auto &s : lane.spans) transpose<Encode>(input, output, s);
+    }
+}
+
 // Every region contributes exactly half its bytes to each plane.
 // Brotli piece boundaries are independent of the layout blocks.
 template<bool Encode>
 bool arrange(const std::vector<Region> &rows, const Counts &counts,
              const uint8_t *input, uint8_t *output, std::vector<Chunk> *chunks,
-             unsigned workers = 8, Effort effort = Effort::Standard) {
+             unsigned workers = 8, Effort effort = Effort::Standard,
+             std::vector<Lane> *prepared = nullptr) {
     // This block size and the restarts at layout and group changes are
     // part of the layout-2 format, independent of the worker count.
     constexpr size_t limit = 512u << 10;
@@ -427,7 +442,7 @@ bool arrange(const std::vector<Region> &rows, const Counts &counts,
                 }
             }
         }
-        if (input) {
+        if (input || prepared) {
             const size_t before = lanes.size();
             for (size_t i = begin; i < begin + n; ++i) {
                 const Region &row = rows[i];
@@ -454,17 +469,12 @@ bool arrange(const std::vector<Region> &rows, const Counts &counts,
         offset += length;
         begin += n;
     }
+    if (prepared) {
+        prepared->swap(lanes);
+        return true;
+    }
     return lanes.empty() || parallel(lanes, workers, [&](const Lane &lane) {
-        if (lane.layout == 2) {
-            by_page<Encode>(input, output, lane);
-        } else if (lane.layout == 1) {
-            for (const auto &s : lane.spans) {
-                if constexpr (Encode) memcpy(output + s.offset, input + s.start, s.length);
-                else memcpy(output + s.start, input + s.offset, s.length);
-            }
-        } else {
-            for (const auto &s : lane.spans) transpose<Encode>(input, output, s);
-        }
+        move_lane<Encode>(input, output, lane);
         return true;
     });
 }
@@ -526,13 +536,83 @@ bool expand(const Chunk &c, uint8_t *dst) {
     BrotliDecoderDestroyInstance(s);
     return status == BROTLI_DECODER_RESULT_SUCCESS && !in && !out;
 }
+#if defined(__APPLE__)
+// A permutation lane covers two contiguous ranges, even when its output
+// spans many resources. Its indexed low bytes can only be restored after
+// both ranges have been decoded, including any crossed Brotli boundaries.
+struct PendingLane {
+    const Lane *lane;
+    const uint8_t *input;
+    uint8_t *output;
+    uint32_t depends;
+};
+
+static void restore_lane(void *context) {
+    const auto &job = *static_cast<const PendingLane *>(context);
+    move_lane<false>(job.input, job.output, *job.lane);
+}
+
+struct LaneGroup {
+    dispatch_group_t group = dispatch_group_create();
+    ~LaneGroup() {
+        if (group) {
+            dispatch_group_wait(group, DISPATCH_TIME_FOREVER);
+            dispatch_release(group);
+        }
+    }
+};
+
+// Call only for at most 32 pieces. Larger, fragmented inputs use the
+// ordinary two-pass path so queue overhead stays bounded.
+bool pipeline(std::vector<Chunk> &chunks, const std::vector<Lane> &lanes,
+              uint8_t *planes, uint8_t *dst) {
+    std::vector<PendingLane> jobs;
+    jobs.reserve(lanes.size());
+    for (const Lane &lane : lanes) {
+        const Span &first = lane.spans.front();
+        const size_t lo = first.offset, hi = lo + first.half;
+        uint32_t depends = 0;
+        for (size_t i = 0; i < chunks.size(); ++i) {
+            const Chunk &c = chunks[i];
+            if ((c.offset < lo + lane.length && c.offset + c.length > lo) ||
+                (c.offset < hi + lane.length && c.offset + c.length > hi))
+                depends |= uint32_t(1) << i;
+        }
+        if (!depends) return false;
+        jobs.push_back({&lane, planes, dst, depends});
+    }
+    // Give dense streams and moderately repetitive planes a head
+    // start. An uncompressed copy can wait until the last jobs.
+    for (auto &c : chunks) {
+        if (c.stored * 2 > c.length) c.priority = 4 * c.length;
+        else if (c.stored * 4 < c.length && c.stored * 8 > c.length) c.priority = c.length;
+    }
+    std::atomic<uint32_t> done{0};
+    auto queue = dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0);
+    // This guard joins all submitted jobs even after a failed stream.
+    // It must be destroyed before the stable jobs vector and both buffers.
+    LaneGroup pending;
+    if (!pending.group) return false;
+    return parallel(chunks, 10, [&](const Chunk &c) {
+        if (!expand(c, planes)) return false;
+        const uint32_t bit = uint32_t(1) << (&c - chunks.data());
+        // Only the final dependency submits each lane. Acquire the prior
+        // writers' completed bytes before handing them to the queue.
+        const uint32_t ready = done.fetch_or(bit, std::memory_order_acq_rel) | bit;
+        for (auto &job : jobs)
+            if ((job.depends & bit) && (job.depends & ready) == job.depends)
+                dispatch_group_async_f(pending.group, queue, &job, restore_lane);
+        return true;
+    });
+}
+#endif
 }  // namespace
 
 static size_t encode_planes(const uint8_t *src, size_t size, uint8_t *dst, unsigned workers, Effort effort) {
     const bool fast = effort != Effort::Standard;
     if (!src || !dst || size < kMin || size > kMax || size % 16 || !workers) return 0;
     // Additional independent planes can run together on wider CPUs.
-    // Never exceed the caller's budget. Decoding remains capped at eight.
+    // Never exceed the caller's budget.
     workers = std::min(workers, effort == Effort::Hybrid ? 10u : 8u);
     try {
         Counts counts{};
@@ -566,8 +646,14 @@ static size_t encode_planes(const uint8_t *src, size_t size, uint8_t *dst, unsig
             // Give mixed high bytes a deeper search over 256 KiB. Repetitive
             // high bytes use a shorter search over twice that history.
             int window = c.sample_high && c.quick == 3 ? 18 : 22;
-            if (effort == Effort::Hybrid && c.quick == 2 && !c.converter_window)
-                window = c.sample_high ? 19 : 20;
+            // Bound the deep dictionary search to 256 KiB. Compact mixed
+            // tables have fewer long runs and benefit from a wider search.
+            if (effort == Effort::Hybrid && c.quick == 4) window = 18;
+            if (effort == Effort::Hybrid && c.quick == 2 && !c.converter_window) {
+                if (c.sample_high) window = 19;
+                else if (c.length < (2u << 20)) c.quick = 3;
+                else window = 20;
+            }
             if (c.converter_window && matching_pairs(c.bytes, c.length) >= kSamplePairs / 8) {
                 // Sorting the low bytes by page has already brought related
                 // entries together. Reserve the deeper search for high bytes.
@@ -645,7 +731,8 @@ extern "C" int nop_planes_decode(const uint8_t *src, size_t stored, uint8_t *dst
             order[i]->length = end - order[i]->start;
         }
         std::vector<Chunk> chunks;
-        arrange<false>(rows, counts, nullptr, nullptr, &chunks);
+        std::vector<Lane> lanes;
+        arrange<false>(rows, counts, nullptr, nullptr, &chunks, 8, Effort::Standard, &lanes);
         for (auto &c : chunks) {
             if (stored - pos < 4) return 0;
             c.stored = u32(src + pos);
@@ -657,7 +744,14 @@ extern "C" int nop_planes_decode(const uint8_t *src, size_t stored, uint8_t *dst
         }
         if (pos != stored) return 0;
         std::unique_ptr<uint8_t[]> planes(new uint8_t[size]);
+#if defined(__APPLE__)
+        if (chunks.size() <= 32 && lanes.size() <= 128)
+            return pipeline(chunks, lanes, planes.get(), dst);
+#endif
         if (!parallel(chunks, 8, [&](const Chunk &c) { return expand(c, planes.get()); })) return 0;
-        return arrange<false>(rows, counts, planes.get(), dst, nullptr);
+        return parallel(lanes, 8, [&](const Lane &l) {
+            move_lane<false>(planes.get(), dst, l);
+            return true;
+        });
     } catch (...) { return 0; }
 }

@@ -125,11 +125,17 @@ static size_t encode_lanes(const uint8_t *src, size_t size, uint8_t *dst, int ef
     int universal = !memcmp(src, "\xca\xfe\xba\xbe", 4) &&
                     !src[4] && !src[5] && !src[6] && src[7] >= 2 && src[7] <= 32;
     if (universal) {
-        size_t bytes = slice_streams(src, size - HEADER - 1, dst+HEADER, size, 0,
+        size_t bytes = 0;
+#if defined(__APPLE__)
+        if (effort == 2)
+            bytes = paired_streams(src, size - HEADER - 1, dst+HEADER, size, 0, workers);
+#endif
+        unsigned kind = bytes ? PAIRED_SLICES : SLICES;
+        if (!bytes) bytes = slice_streams(src, size - HEADER - 1, dst+HEADER, size, 0,
                                      effort == 2 ? 4 : effort ? 1 : 6, workers);
         if (bytes) {
             memcpy(dst, "NSB1", 4);
-            dst[4] = SLICES;
+            dst[4] = (uint8_t)kind;
             for (unsigned i=0; i<4; ++i) dst[5+i] = (uint8_t)(size >> (8*i));
             return HEADER+bytes;
         }
@@ -159,10 +165,16 @@ static size_t encode_lanes(const uint8_t *src, size_t size, uint8_t *dst, int ef
        Keep the existing single-stream layout and retry normally if a
        segment would exceed its share of the destination buffer. */
     if (effort == 2 && used >= (1u << 20)) {
-        size_t group = (used + 3) / 4;
+        /* A narrow, high-entropy column should not displace its
+           neighbors from the match table. Search shorter chunks of
+           prefix-coded text more thoroughly in parallel. */
+        size_t parts = width == LINES ? 8 : 4;
+        if (width > 8 && width <= 64 && used / width >= (32u << 10))
+            parts = width;
+        size_t group = (used + parts - 1) / parts;
         const size_t bytes = encode_segments(input, used, dst + HEADER, stored,
-                                             group, 4, workers, 0, (unsigned)group,
-                                             tar ? 5 : 4);
+                                             group, parts, workers, 0, (unsigned)group,
+                                             tar || width == LINES ? 5 : 4);
         if (bytes) { stored = bytes; ok = 1; }
     }
 #endif
@@ -201,6 +213,8 @@ int nop_lanes_decode(const uint8_t *src, size_t size, uint8_t *dst, size_t expec
     unsigned width = src[4];
     size_t used = 0;
     for (unsigned i = 0; i < 4; ++i) used |= (size_t)src[5+i] << (8*i);
+    if (width == PAIRED_SLICES)
+        return used == expected && paired_streams(src+HEADER, size-HEADER, dst, expected, 1, 8) == expected;
     if (width == SLICES)
         return used == expected && slice_streams(src+HEADER, size-HEADER, dst, expected, 1, 0, 2) == expected;
     if (!used || used > expected || (width != LINES &&

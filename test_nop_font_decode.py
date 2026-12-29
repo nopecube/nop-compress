@@ -166,15 +166,15 @@ class NativeFontSplit(unittest.TestCase):
         with patch.object(nop_repack._native, "decode_font", return_value=None):
             self.assertEqual(nop_font.decode(frame, len(raw)), raw)
 
-    @unittest.skipUnless(hasattr(nop_repack._native, "encode_font_hybrid"), "requires Hybrid encoder")
-    def test_opcode_models_with_independent_states_and_invalid_headers(self):
+    def _word_font(self, noisy_ends=False):
         # PUSHB[3], three operand bytes, then a correlated pair of opcodes.
         # Every glyph has a distinct program. The final packet is uneven.
         import random
         rng = random.Random(771)
-        count, pushes = 91, 8193
-        header = struct.pack(">hhhhhHH", 1, 0, 0, 0, 0, 1, pushes * 6)
-        glyph = header + b"\0" * (6 * pushes) + b"\x39\x01"
+        count, pushes, word_groups = 91, 8193, 365
+        hint_bytes = pushes * 6 + word_groups * 17
+        header = struct.pack(">hhhhhHH", 1, 0, 0, 0, 0, 1, hint_bytes)
+        glyph = header + b"\0" * hint_bytes + b"\x39\x01"
         raw = self._repeated_glyph(glyph, count)
         start = struct.unpack_from(">I", raw, 12 + 16 + 8)[0]
         for k in range(count):
@@ -182,15 +182,43 @@ class NativeFontSplit(unittest.TestCase):
             stop = i + 6 * pushes
             raw[i:stop:6] = b"\xb2" * pushes
             values = rng.randbytes(pushes)
-            raw[i+4:stop:6] = values.translate(bytes(96 + (v & 31) for v in range(256)))
-            raw[i+5:stop:6] = values.translate(bytes(32 + (v & 31) for v in range(256)))
-        raw = bytes(raw)
+            raw[i+4:stop:6] = values.translate(bytes(96 + (v & 7) for v in range(256)))
+            raw[i+5:stop:6] = values.translate(bytes(32 + (v & 7) for v in range(256)))
+            # PUSHW[8] uses the three-byte contexts for its high byte lane.
+            words = bytearray(word_groups * 17)
+            words[::17] = bytes([191]) * word_groups
+            for j in range(1, 17, 2):
+                words[j::17] = rng.randbytes(word_groups).translate(bytes(v % 3 for v in range(256)))
+            if noisy_ends and not 35 <= k < 56:
+                for j in range(1, 17, 2):
+                    words[j::17] = rng.randbytes(word_groups)
+            raw[stop:stop+len(words)] = words
+        return bytes(raw)
+
+    @unittest.skipUnless(hasattr(nop_repack._native, "encode_font_hybrid"), "requires Hybrid encoder")
+    def test_incompressible_push_word_tails_keep_the_font_transform(self):
+        # The middle sample favors rANS, but its full tables exceed the lane budget.
+        raw = self._word_font(noisy_ends=True)
+        native = nop_repack._native
+        frame = native.encode_font_hybrid(raw, 8)
+        self.assertIsNotNone(frame)
+        header = struct.unpack_from("<30I", frame)
+        self.assertEqual(header[0] >> 28, 15)
+        self.assertEqual(header[27] >> 30, 1)
+        self.assertEqual(native.decode_font(frame, len(raw)), raw)
+        with patch.object(native, "decode_font", return_value=None):
+            self.assertEqual(nop_font.decode(frame, len(raw)), raw)
+
+    @unittest.skipUnless(hasattr(nop_repack._native, "encode_font_hybrid"), "requires Hybrid encoder")
+    def test_opcode_models_with_independent_states_and_invalid_headers(self):
+        raw = self._word_font()
         native = nop_repack._native
         frame = native.encode_font_hybrid(raw, 8)
         self.assertEqual(frame, native.encode_font_hybrid(raw, 1))
         words = struct.unpack_from("<30I", frame)
-        self.assertEqual(words[0] >> 29, 7)
+        self.assertEqual(words[0] >> 28, 15)
         self.assertEqual(words[21] >> 30, 0)
+        self.assertEqual(words[27] >> 30, 0)
         self.assertEqual(native.decode_font(frame, len(raw)), raw)
         with patch.object(native, "decode_font", return_value=None):
             self.assertEqual(nop_font.decode(frame, len(raw)), raw)
@@ -202,7 +230,10 @@ class NativeFontSplit(unittest.TestCase):
                 nop_font.decode(bad, len(raw))
 
         reject(0, struct.pack("<I", words[0] & ~(1 << 30)))
+        reject(0, struct.pack("<I", words[0] & ~(1 << 29)))
         reject(84, struct.pack("<I", words[21] | (1 << 30)))
+        word_packet = 120 + sum(n & 0x3fffffff for n in words[3:27:2])
+        reject(word_packet, bytes([255, 255]))
         packet = 120 + sum(n & 0x3fffffff for n in words[3:21:2]) + 20
         reject(packet, b"\xff\xff")
         pairs = struct.unpack_from("<H", frame, packet)[0]

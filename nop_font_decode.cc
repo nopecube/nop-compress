@@ -63,9 +63,11 @@ struct Lane {
 // frequent pair. Only the model selector and normalized intervals travel
 // with the stream. There is no dependency between the six packets.
 constexpr uint32_t kOpcodeAns = UINT32_C(1) << 29;
+constexpr uint32_t kTriples = UINT32_C(1) << 28;
 constexpr unsigned kExtra = 256;
 constexpr unsigned kScale = 1024;
 constexpr unsigned kLower = 65536;
+constexpr unsigned kTripleMethod = 5;
 constexpr unsigned kAnsMethod = 4;  // Internal tag, never a method field.
 
 unsigned get16(const uint8_t* p) { return p[0] | (unsigned(p[1]) << 8); }
@@ -85,12 +87,24 @@ struct OpcodeModels {
   }
 };
 
+// A 16-bit context blends the two older opcodes while preserving the
+// immediate predecessor for the backoff model. Collisions share a model.
+uint16_t hint_key(uint32_t history) {
+  return uint16_t(history + ((history >> 8) & 0xff00) * 197u);
+}
+
 bool pack_opcodes(const uint8_t* data, size_t size, uint8_t* output, size_t& capacity) {
   auto pairs = std::make_unique<uint32_t[]>(65536);
-  for (size_t i = 1; i < size; ++i) ++pairs[be16(data + i - 1)];
+  // Sample a bounded number of transitions, with an odd step to avoid
+  // locking on the same instruction in common even-length sequences.
+  const size_t stride = (size / 32768) | 1;
+  for (size_t i = 3; i < size; i += stride) {
+    const unsigned history = (unsigned(data[i - 3]) << 16) | be16(data + i - 2);
+    ++pairs[hint_key(history)];
+  }
   // Each extra table costs space. Limit both its minimum usage and the
   // number of tables, even for input with uniformly distributed pairs.
-  unsigned threshold = unsigned(size / 2048 + 1);
+  unsigned threshold = unsigned(size / stride / 4096 + 1);
   while (std::count_if(pairs.get(), pairs.get() + 65536,
                        [threshold](unsigned n) { return n >= threshold; }) > int(kExtra))
     threshold *= 2;
@@ -108,10 +122,10 @@ bool pack_opcodes(const uint8_t* data, size_t size, uint8_t* output, size_t& cap
   using Histogram = std::array<uint32_t, 256>;
   auto tables = std::make_unique<Histogram[]>(used);
   for (unsigned j = 0; j < 4; ++j) {
-    uint16_t key = 0;
+    uint32_t key = 0;
     for (size_t i = slice(size, j), end = slice(size, j+1); i < end; ++i) {
-      ++tables[models->index[key]][data[i]];
-      key = uint16_t((key << 8) | data[i]);
+      ++tables[models->index[hint_key(key)]][data[i]];
+      key = (key << 8) | data[i];
     }
   }
   for (unsigned i = 0; i < used; ++i) {
@@ -139,19 +153,26 @@ bool pack_opcodes(const uint8_t* data, size_t size, uint8_t* output, size_t& cap
   uint8_t* words = output + capacity;
   uint32_t states[4] = {kLower, kLower, kLower, kLower};
   size_t starts[4] = {0, slice(size, 1), slice(size, 2), slice(size, 3)};
-  for (size_t i = size; i-- > 0;) {
-    const uint8_t* src = data + starts[i & 3] + i / 4;
-    unsigned key = i >= 8 ? be16(src - 2) : i >= 4 ? src[-1] : 0;
-    unsigned cell = tables[models->index[key]][*src];
-    unsigned freq = cell >> 16;
-    uint32_t x = states[i & 3];
+  auto put = [&](unsigned j, size_t at) {
+    const uint8_t* src = data + starts[j] + at;
+    const uint32_t code = at >= 3 ? be32(src - 3) :
+        at == 2 ? (be16(src - 2) << 8) | src[0] :
+        at == 1 ? be16(src - 1) : *src;
+    const unsigned cell = tables[models->index[hint_key(code >> 8)]][uint8_t(code)];
+    const unsigned freq = cell >> 16;
+    uint32_t x = states[j];
     if ((x >> 22) >= freq) {
       if (size_t(words - p) < 18) return false;
       words -= 2;
       put16(words, x);
       x >>= 16;
     }
-    states[i & 3] = (x / freq << 10) + x % freq + (cell & 65535);
+    states[j] = (x / freq << 10) + x % freq + (cell & 65535);
+    return true;
+  };
+  for (unsigned j = size % 4; j-- > 0;) if (!put(j, size / 4)) return false;
+  for (size_t i = size / 4; i-- > 0;) {
+    if (!put(3, i) || !put(2, i) || !put(1, i) || !put(0, i)) return false;
   }
   for (unsigned x : states) {
     put16(p, x); put16(p + 2, x >> 16); p += 4;
@@ -166,7 +187,7 @@ bool pack_opcodes(const uint8_t* data, size_t size, uint8_t* output, size_t& cap
 // Repetitive programs with a small set of instructions tend to favor
 // Brotli. Leave a margin for differences across the rest of the font.
 bool prefer_opcode_ans(const Bytes& ops) {
-  constexpr size_t sample = 1u << 16;
+  constexpr size_t sample = 48u << 10;
   if (ops.size() < sample) return false;
   const uint8_t* src = ops.data() + (ops.size() - sample) / 2;
   size_t ans = sample, brotli = BrotliEncoderMaxCompressedSize(sample);
@@ -176,6 +197,7 @@ bool prefer_opcode_ans(const Bytes& ops) {
          ans * 16 < brotli * 15;
 }
 
+template<bool triples>
 bool unpack_opcodes(const Lane& lane) try {
   const uint8_t* p = lane.src;
   const uint8_t* end = p + lane.stored;
@@ -206,33 +228,40 @@ bool unpack_opcodes(const Lane& lane) try {
   }
   if (end - p < 16 || (end - p) % 2) return false;
   uint32_t states[4];
-  uint16_t keys[4]{};
+  uint32_t keys[4]{};
   uint8_t* dst[4];
   for (unsigned j = 0; j < 4; ++j) {
     states[j] = le32(p); p += 4;
     if (states[j] < kLower) return false;
     dst[j] = lane.data + slice(lane.size, j);
   }
-  for (size_t i = 0; i < lane.size; ++i) {
-    const unsigned j = i & 3;
+  auto symbol = [&](unsigned j, size_t at) {
     const uint32_t x = states[j], slot = x & (kScale - 1);
-    const unsigned cell = table[models->index[keys[j]] * kScale + slot];
+    uint16_t key = triples ? hint_key(keys[j]) : uint16_t(keys[j]);
+    const unsigned cell = table[models->index[key] * kScale + slot];
     if (!cell) return false;
-    keys[j] = uint16_t((keys[j] << 8) | uint8_t(cell));
-    dst[j][i / 4] = uint8_t(cell);
+    keys[j] = (keys[j] << 8) | uint8_t(cell);
+    dst[j][at] = uint8_t(cell);
     uint32_t next = (x >> 10) * (cell >> 18) + slot - ((cell >> 8) & (kScale - 1));
     if (next < kLower) {
       if (end - p < 2) return false;
       next = (next << 16) | get16(p); p += 2;
     }
     states[j] = next;
+    return true;
+  };
+  size_t rounds = lane.size / 4;
+  for (size_t i = 0; i < rounds; ++i) {
+    if (!symbol(0, i) || !symbol(1, i) || !symbol(2, i) || !symbol(3, i)) return false;
   }
+  for (unsigned j = 0; j < lane.size % 4; ++j) if (!symbol(j, rounds)) return false;
   for (unsigned state : states) if (state != kLower) return false;
   return p == end;
 } catch (...) { return false; }
 
 bool decode(const Lane& lane) {
-  if (lane.method == kAnsMethod) return unpack_opcodes(lane);
+  if (lane.method == kAnsMethod) return unpack_opcodes<false>(lane);
+  if (lane.method == kTripleMethod) return unpack_opcodes<true>(lane);
   if (!lane.size) return true;
   const uint8_t* input = lane.src;
   uint8_t* output = lane.data;
@@ -438,6 +467,7 @@ struct EncodePart {
   size_t cost() const {
     // The longer match search on flags and tables can outweigh a larger
     // coordinate lane. Start those jobs early enough to overlap them.
+    if (lane == 12) return 4 * length;
     return length * (quality >= 4 ? 4 : quality >= 2 ? 2 : 1);
   }
 };
@@ -451,6 +481,7 @@ struct EncodeJobs {
   bool grouped = false;
   bool xor_packets = false;
   bool opcode_ans = false;
+  bool word_ans = false;
   std::array<Bytes, kLanes> raw;
   std::array<EncodePart, kMaxParts> parts;
   std::array<EncodePart*, kMaxParts> order;
@@ -525,6 +556,20 @@ void encode_worker(void* ctx, size_t) try {
     }
     if (jobs.xor_packets && idx == 11)
       xor_differences(jobs.raw[idx].data() + part.offset, part.length);
+    // The high byte of each PUSH word has a smaller alphabet than the
+    // rest of its operands. Only one worker owns this lane. Decide there,
+    // and read the selected method only after all workers have returned.
+    if (idx == 12 && jobs.opcode_ans && part.length >= (256u << 10) &&
+        prefer_opcode_ans(jobs.raw[12])) {
+      // A compressible sample can overstate the savings on the full lane.
+      // Keep its Brotli budget intact if the entropy tables do not fit.
+      size_t size = part.stored;
+      if (pack_opcodes(jobs.raw[idx].data(), part.length, part.packed.get(), size)) {
+        part.stored = size;
+        jobs.word_ans = true;
+        continue;
+      }
+    }
     if (jobs.opcode_ans && idx == 9) {
       if (pack_opcodes(jobs.raw[idx].data() + part.offset, part.length, part.packed.get(), part.stored))
         continue;
@@ -1202,7 +1247,7 @@ static size_t encode_font(const uint8_t* data, size_t size, uint8_t* dst,
     encode_worker(&jobs, 0);
   }
   if (!jobs.ok.load(std::memory_order_relaxed)) return 0;
-  store32(dst, start | (jobs.opcode_ans ? kOpcodeAns : 0) |
+  store32(dst, start | (jobs.opcode_ans ? kOpcodeAns | kTriples : 0) |
                (grouped ? kGrouped : 0) | (packets ? kPackets : 0));
   store32(dst + 4, length);
   size_t pos = kHeader;
@@ -1223,7 +1268,7 @@ static size_t encode_font(const uint8_t* data, size_t size, uint8_t* dst,
     }
     const size_t n = pos - begin;
     uint32_t method = n ? ((i == 11 && use_xor) ? 3u : 1u) : 0;
-    if (jobs.opcode_ans && i == 9) method = 0;
+    if ((jobs.opcode_ans && i == 9) || (jobs.word_ans && i == 12)) method = 0;
     store32(dst + 8 + 8 * i, jobs.raw[i].size());
     store32(dst + 12 + 8 * i, (method << 30) | n);
   }
@@ -1248,8 +1293,9 @@ extern "C" int nop_font_decode(const uint8_t* data, size_t stored, uint8_t* dst,
   const bool grouped = le32(data) & kGrouped;
   const bool packets = le32(data) & kPackets;
   const bool opcode_ans = le32(data) & kOpcodeAns;
-  if ((packets && !grouped) || (opcode_ans && !packets)) return 0;
-  size_t start = le32(data) & ~(kGrouped | kPackets | kOpcodeAns), length = le32(data + 4);
+  const bool triples = le32(data) & kTriples;
+  if ((packets && !grouped) || (opcode_ans && !packets) || (triples && !opcode_ans)) return 0;
+  size_t start = le32(data) & ~(kGrouped | kPackets | kOpcodeAns | kTriples), length = le32(data + 4);
   if (!length || length > expected || start > expected - length || le32(data + 8) != expected - length)
     return 0;
 
@@ -1275,10 +1321,14 @@ extern "C" int nop_font_decode(const uint8_t* data, size_t stored, uint8_t* dst,
         if (!part || part > n - used) return 0;
         const size_t from = size * j / kSections, to = size * (j + 1) / kSections;
         jobs.lanes[jobs.count++] = {data + pos + used, fields[i].data + from,
-                                    part, to - from, entropy ? kAnsMethod : method};
+                                    part, to - from, entropy ? (triples ? kTripleMethod : kAnsMethod) : method};
         used += part;
       }
     } else {
+      if (triples && i == 12 && size && (word >> 30) == 0) {
+        if (size < (256u << 10)) return 0;
+        fields[i].method = kTripleMethod;
+      }
       jobs.lanes[jobs.count++] = fields[i];
     }
     raw += size;

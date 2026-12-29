@@ -4,6 +4,7 @@ import hashlib
 from pathlib import Path
 import random
 import struct
+import sys
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 import unittest
@@ -181,6 +182,38 @@ class NativeLanes(unittest.TestCase):
         # normal lanes, never changing or dropping bytes from the original.
         self.roundtrip(raw[:36]+bytes(4)+raw[40:], 1)
 
+    def test_paired_macho_packets_without_platform_encoder(self):
+        # Construct code 130 directly so native readers on non-Apple hosts
+        # exercise the serial decoder too. A 1 MiB minimum span gives three
+        # 288 KiB stripes and a 160 KiB tail, plus any subtype-specific bytes.
+        header = bytearray(struct.pack(">II", 0xcafebabe, 4))
+        gap = b"original padding"
+        offset = 88 + len(gap)
+        spans = []
+        for i, cpu in enumerate((0x1000007, 0x1000007, 0x100000c, 0x100000c)):
+            lengths = [288 << 10] * 3 + [(160 << 10) + i]
+            header.extend(struct.pack(">5I", cpu, i, offset, sum(lengths), 0))
+            spans.append([bytes([65 + 4*i + j]) * n for j, n in enumerate(lengths)])
+            offset += sum(lengths)
+        raw = bytes(header) + gap + b"".join(piece for span in spans for piece in span)
+        packets = []
+        for first in (0, 2):
+            for j in range(4):
+                payload = spans[first][j] + spans[first+1][j]
+                if not packets:
+                    payload += gap
+                packets.append(nop_repack._native.encode_lane(payload))
+        prefix = b"NSB1\x82" + struct.pack("<I", len(raw)) + bytes(header)
+
+        def frame():
+            return prefix + struct.pack(">8I", *map(len, packets)) + b"".join(packets)
+
+        self.assertEqual(codec.decode(frame(), len(raw)), raw)
+        # A complete Brotli stream with the wrong output size must fail.
+        packets[7] = nop_repack._native.encode_lane(spans[2][3] + spans[3][3][:-1])
+        with self.assertRaises(ValueError):
+            codec.decode(frame(), len(raw))
+
     @unittest.skipUnless(hasattr(nop_repack._native, "encode_stream_hybrid"),
                          "native hybrid codec not built")
     def test_hybrid_family_streams_span_multiple_stripes(self):
@@ -199,7 +232,26 @@ class NativeLanes(unittest.TestCase):
         for limit in (1, 2, 6):
             self.assertEqual(frame, nop_repack._native.encode_stream_hybrid(raw, limit))
         self.assertIsNone(nop_repack._native.encode_stream_hybrid(raw, 0))
-        self.assertEqual(frame[:5], b"NSB1\x81")
+        if sys.platform == "darwin":
+            self.assertEqual(frame[:5], b"NSB1\x82")
+            at = 9 + len(header)
+            lengths = struct.unpack_from(">8I", frame, at)
+            self.assertEqual(at + 32 + sum(lengths), len(frame))
+            for index in range(8):
+                offset = at + 4 * index
+                for n in (0, 0xffffffff):
+                    bad = frame[:offset] + struct.pack(">I", n) + frame[offset+4:]
+                    with self.assertRaises(ValueError):
+                        codec.decode(bad, len(raw))
+            # Shift the packet boundary by one byte without changing the sum.
+            bad = frame[:at] + struct.pack(">II", lengths[0]+1, lengths[1]-1) + frame[at+8:]
+            with self.assertRaises(ValueError):
+                codec.decode(bad, len(raw))
+            fast = nop_repack._native.encode_stream_fast(raw, 3)
+            self.assertEqual(fast[:5], b"NSB1\x81")
+            self.assertEqual(codec.decode(fast, len(raw)), raw)
+        else:
+            self.assertEqual(frame[:5], b"NSB1\x81")
         self.assertEqual(hashlib.sha256(codec.decode(frame, len(raw))).digest(),
                          hashlib.sha256(raw).digest())
         for corrupt in (frame[:-1], frame + b"\0"):
